@@ -2,7 +2,26 @@
 
 [![hexlet-check](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/hexlet-check.yml/badge.svg)](https://github.com/VictoriscominG/go-from-scratch-project-316/actions)
 
-Разработайте утилиту для обхода и анализа сайтов
+Консольный парсер сайтов на Go: обходит страницы, проверяет ссылки и статические
+файлы, собирает SEO-метрики и формирует JSON-отчёт.
+
+## Быстрый старт
+
+    make build
+    bin/hexlet-go-crawler --help
+    make run URL=https://example.com
+
+## Команды
+
+- `make build` — собрать бинарник в `bin/`;
+- `make test` — запустить тесты с гонками и покрытием;
+- `make run URL=<адрес>` — запустить краулер (без URL выведет справку);
+- `make lint` — прогнать golangci-lint (если установлен).
+
+## Примеры запуска
+
+    bin/hexlet-go-crawler https://example.com
+    bin/hexlet-go-crawler --depth 2 --workers 8 https://example.test
 
 Учебный проект Хекслета: https://ru.hexlet.io/programs/go-from-scratch
 Как это должно работать: https://files.hexlet.app/a/yh0n1r
