@@ -1,23 +1,61 @@
-package crawler
+package crawler_test
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"code/code/crawler"
 )
 
-func TestAnalyzeDraftReport(t *testing.T) {
+// roundTripFunc — адаптер, позволяющий заменить транспорт http.Client обычной
+// функцией. Благодаря ему HTTP-логику краулера можно тестировать без реальных
+// сетевых вызовов: клиент передаётся в Analyze через Options.HTTPClient.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// fakeClient собирает http.Client с подменённым транспортом.
+func fakeClient(fn roundTripFunc) *http.Client {
+	return &http.Client{Transport: fn}
+}
+
+// decodeReport разбирает JSON-отчёт, возвращённый Analyze.
+func decodeReport(t *testing.T, data []byte) crawler.Report {
+	t.Helper()
+	var report crawler.Report
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	return report
+}
+
+// requireSinglePage проверяет, что в отчёте ровно одна страница, и возвращает её.
+func requireSinglePage(t *testing.T, report crawler.Report) crawler.PageResult {
+	t.Helper()
+	if len(report.Pages) != 1 {
+		t.Fatalf("len(pages) = %d, want 1", len(report.Pages))
+	}
+	return report.Pages[0]
+}
+
+// Успешный ответ 200 OK: краулер помечает страницу как ok.
+func TestAnalyzeSuccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, "<html><body>ok</body></html>")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html><body>ok</body></html>"))
 	}))
 	defer srv.Close()
 
-	data, err := Analyze(context.Background(), Options{
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
 		URL:        srv.URL,
 		HTTPClient: srv.Client(),
 		IndentJSON: true,
@@ -26,21 +64,14 @@ func TestAnalyzeDraftReport(t *testing.T) {
 		t.Fatalf("Analyze() error: %v", err)
 	}
 
-	var report Report
-	if err := json.Unmarshal(data, &report); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
-	}
-
+	report := decodeReport(t, data)
 	if report.RootURL != srv.URL {
 		t.Errorf("root_url = %q, want %q", report.RootURL, srv.URL)
 	}
 	if report.GeneratedAt == "" {
 		t.Error("generated_at is empty")
 	}
-	if len(report.Pages) != 1 {
-		t.Fatalf("len(pages) = %d, want 1", len(report.Pages))
-	}
-	page := report.Pages[0]
+	page := requireSinglePage(t, report)
 	if page.URL != srv.URL {
 		t.Errorf("page.url = %q, want %q", page.URL, srv.URL)
 	}
@@ -52,66 +83,157 @@ func TestAnalyzeDraftReport(t *testing.T) {
 	}
 }
 
-func TestAnalyzeNetworkError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	url := srv.URL
-	srv.Close() // сервер закрыт — любой запрос приведёт к сетевой ошибке
-
-	data, err := Analyze(context.Background(), Options{
-		URL:        url,
-		HTTPClient: &http.Client{},
-		Timeout:    500 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("network error must go into report, not fail Analyze: %v", err)
-	}
-
-	var report Report
-	if err := json.Unmarshal(data, &report); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
-	}
-	if len(report.Pages) != 1 || report.Pages[0].Status != "error" {
-		t.Fatalf("pages = %+v, want one page with status error", report.Pages)
-	}
-}
-
-func TestAnalyzeRetries(t *testing.T) {
-	var calls atomic.Int32
+// Невалидный статус 404: ответ получен, но это не успех.
+func TestAnalyzeNotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if calls.Add(1) <= 2 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		_, _ = fmt.Fprint(w, "<html>recovered</html>")
+		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
-	data, err := Analyze(context.Background(), Options{
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
 		URL:        srv.URL,
-		Retries:    2,
 		HTTPClient: srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("Analyze() error: %v", err)
 	}
 
-	var report Report
-	if err := json.Unmarshal(data, &report); err != nil {
-		t.Fatalf("unmarshal report: %v", err)
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.HTTPStatus != http.StatusNotFound {
+		t.Errorf("page.http_status = %d, want %d", page.HTTPStatus, http.StatusNotFound)
 	}
-	if got := calls.Load(); got != 3 {
-		t.Errorf("requests made = %d, want 3 (2 retries)", got)
+	if page.Status != "error" {
+		t.Errorf("page.status = %q, want error", page.Status)
 	}
-	if report.Pages[0].Status != "ok" {
-		t.Errorf("page.status = %q, want ok after retry", report.Pages[0].Status)
+	if page.Error == "" {
+		t.Error("page.error is empty, want a message about unexpected status")
 	}
 }
 
-func TestAnalyzeValidation(t *testing.T) {
-	if _, err := Analyze(context.Background(), Options{URL: ""}); err == nil {
-		t.Error("want error for empty url")
+// Серверная ошибка 500: краулер делает повторные попытки и сообщает об ошибке.
+func TestAnalyzeServerErrorRetries(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        srv.URL,
+		Retries:    2,
+		Timeout:    50 * time.Millisecond,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
 	}
-	if _, err := Analyze(context.Background(), Options{URL: "not-a-url"}); err == nil {
-		t.Error("want error for invalid url")
+
+	if got := calls.Load(); got != 3 {
+		t.Errorf("requests made = %d, want 3 (initial request + 2 retries)", got)
+	}
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "error" {
+		t.Errorf("page.status = %q, want error after exhausting retries", page.Status)
+	}
+	if !strings.Contains(page.Error, "500") {
+		t.Errorf("page.error = %q, want it to mention status 500", page.Error)
+	}
+}
+
+// Сетевой сбой: транспорт клиента возвращает ошибку вместо ответа.
+// Ошибка должна попасть в отчёт, а не быть возвращена как ошибка Analyze.
+func TestAnalyzeNetworkError(t *testing.T) {
+	client := fakeClient(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://example.test",
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("network error must be reported in the report, not returned as error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "error" {
+		t.Errorf("page.status = %q, want error", page.Status)
+	}
+	if !strings.Contains(page.Error, "connection refused") {
+		t.Errorf("page.error = %q, want it to contain the transport error", page.Error)
+	}
+}
+
+// Таймаут: транспорт ждёт отмены контекста запроса, что имитирует зависание.
+func TestAnalyzeTimeout(t *testing.T) {
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://example.test",
+		Timeout:    50 * time.Millisecond,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("timeout must be reported in the report, not returned as error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "error" {
+		t.Errorf("page.status = %q, want error", page.Status)
+	}
+	if page.Error == "" {
+		t.Error("page.error is empty, want a timeout description")
+	}
+}
+
+// Проверяем, что опции прокидываются в HTTP-запрос: User-Agent и Accept.
+func TestAnalyzeSendsConfiguredHeaders(t *testing.T) {
+	var gotUserAgent, gotAccept string
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		gotUserAgent = req.Header.Get("User-Agent")
+		gotAccept = req.Header.Get("Accept")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       http.NoBody,
+		}, nil
+	})
+
+	if _, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://example.test",
+		UserAgent:  "custom-agent/1.0",
+		HTTPClient: client,
+	}); err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	if gotUserAgent != "custom-agent/1.0" {
+		t.Errorf("User-Agent = %q, want custom-agent/1.0", gotUserAgent)
+	}
+	if gotAccept == "" {
+		t.Error("Accept header is empty, want it to be set")
+	}
+}
+
+// Валидация входа: некорректный URL возвращает ошибку до любых запросов.
+func TestAnalyzeValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+	}{
+		{name: "empty url", url: ""},
+		{name: "relative url", url: "not-a-url"},
+		{name: "unsupported scheme", url: "ftp://example.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := crawler.Analyze(context.Background(), crawler.Options{URL: tt.url}); err == nil {
+				t.Errorf("Analyze(%q) error = nil, want validation error", tt.url)
+			}
+		})
 	}
 }
