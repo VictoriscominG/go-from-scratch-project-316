@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -74,6 +75,9 @@ func TestAnalyzeSuccess(t *testing.T) {
 	page := requireSinglePage(t, report)
 	if page.URL != srv.URL {
 		t.Errorf("page.url = %q, want %q", page.URL, srv.URL)
+	}
+	if page.BrokenLinks == nil {
+		t.Error("broken_links is null, want empty array")
 	}
 	if page.HTTPStatus != http.StatusOK {
 		t.Errorf("page.http_status = %d, want %d", page.HTTPStatus, http.StatusOK)
@@ -235,5 +239,92 @@ func TestAnalyzeValidation(t *testing.T) {
 				t.Errorf("Analyze(%q) error = nil, want validation error", tt.url)
 			}
 		})
+	}
+}
+
+// На странице есть рабочая ссылка, битая (404), mailto, пустая и якорь.
+// В отчёте должна остаться только битая — остальное либо доступно, либо игнорируется.
+func TestAnalyzeDetectsBrokenLinks(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`<!doctype html><html><body>
+				<a href="/good.html">good</a>
+				<a href="/missing.css">missing</a>
+				<a href="mailto:someone@example.com">mail</a>
+				<a href="">empty</a>
+				<a href="#top">anchor</a>
+			</body></html>`))
+		case "/good.html":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        srv.URL,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if len(page.BrokenLinks) != 1 {
+		t.Fatalf("broken_links = %+v, want exactly 1 broken link", page.BrokenLinks)
+	}
+	got := page.BrokenLinks[0]
+	if got.URL != srv.URL+"/missing.css" {
+		t.Errorf("broken url = %q, want %q", got.URL, srv.URL+"/missing.css")
+	}
+	if got.StatusCode != http.StatusNotFound {
+		t.Errorf("status_code = %d, want %d", got.StatusCode, http.StatusNotFound)
+	}
+	if got.Error != "" {
+		t.Errorf("error = %q, want empty for http failure", got.Error)
+	}
+}
+
+// Ссылка на недоступный хост: сетевая ошибка попадает в поле Error,
+// поле status_code остаётся пустым. Тест не зависит от метода запроса.
+func TestAnalyzeBrokenLinkNetworkError(t *testing.T) {
+	pageHTML := `<html><body><a href="http://cdn.example.test/app.js">script</a></body></html>`
+
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "cdn.example.test" {
+			return nil, errors.New("dial tcp: lookup cdn.example.test: no such host")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(pageHTML)),
+		}, nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://example.test",
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if len(page.BrokenLinks) != 1 {
+		t.Fatalf("broken_links = %+v, want exactly 1 broken link", page.BrokenLinks)
+	}
+	got := page.BrokenLinks[0]
+	if got.URL != "http://cdn.example.test/app.js" {
+		t.Errorf("broken url = %q, want cdn.example.test/app.js", got.URL)
+	}
+	if got.StatusCode != 0 {
+		t.Errorf("status_code = %d, want 0 for network error", got.StatusCode)
+	}
+	if !strings.Contains(got.Error, "no such host") {
+		t.Errorf("error = %q, want it to contain the network error", got.Error)
 	}
 }
