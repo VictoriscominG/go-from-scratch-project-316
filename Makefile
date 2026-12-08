@@ -1,4 +1,4 @@
-.PHONY: build tidy test run lint lint-fix clean
+.PHONY: build tidy test cover run lint lint-fix clean
 
 # Имя и путь собираемого бинарника (относительно корня проекта).
 BINARY := bin/hexlet-go-crawler
@@ -15,6 +15,10 @@ tidy:
 # с детектором гонок (-race) и отчётом о покрытии кода тестами (-cover).
 test:
 	go test -race -cover ./...
+
+# Запустить тесты с формированием файла покрытия coverage.out (для SonarCloud).
+cover:
+	go test -race -coverprofile=coverage.out -covermode=atomic ./...
 
 # Запустить краулер на указанном сайте.
 # Пример: make run URL=https://example.com
