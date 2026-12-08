@@ -44,6 +44,7 @@ type PageResult struct {
 	Depth        int          `json:"depth"`
 	HTTPStatus   int          `json:"http_status"`
 	Status       string       `json:"status"`
+	SEO          SEO          `json:"seo"`
 	Error        string       `json:"error,omitempty"`
 	BrokenLinks  []BrokenLink `json:"broken_links"`
 	DiscoveredAt string       `json:"discovered_at"`
@@ -179,11 +180,13 @@ func (c *crawler) run(ctx context.Context) error {
 	case status >= 200 && status < 400:
 		page.HTTPStatus = status
 		page.Status = "ok"
+		page.SEO = extractSEO(body)
 		page.BrokenLinks = c.findBrokenLinks(ctx, c.opts.URL, body)
 	default:
 		page.HTTPStatus = status
 		page.Status = "error"
 		page.Error = fmt.Sprintf("unexpected http status: %d", status)
+		page.SEO = extractSEO(body)
 	}
 
 	c.report.Pages = append(c.report.Pages, page)

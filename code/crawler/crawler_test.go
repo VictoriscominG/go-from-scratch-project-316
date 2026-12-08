@@ -328,3 +328,92 @@ func TestAnalyzeBrokenLinkNetworkError(t *testing.T) {
 		t.Errorf("error = %q, want it to contain the network error", got.Error)
 	}
 }
+
+// serveHTML поднимает тестовый сервер, который на любой запрос отдаёт
+// переданный HTML с кодом 200. Сервер автоматически закрывается по завершении
+// теста. Возвращает сам сервер и его URL.
+func serveHTML(t *testing.T, html string) (*httptest.Server, string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, html)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, srv.URL
+}
+
+// Все три SEO-тега присутствуют: флаги true, тексты очищены от лишних пробелов.
+func TestAnalyzeSEOAllTagsPresent(t *testing.T) {
+	srv, url := serveHTML(t, `<html><head>
+		<title>  Example   Test  </title>
+		<meta name="description" content="Short   description">
+	</head><body><h1>Hello</h1></body></html>`)
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        url,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	got := requireSinglePage(t, decodeReport(t, data)).SEO
+	if !got.HasTitle || got.Title != "Example Test" {
+		t.Errorf("title = (%v, %q), want (true, %q)", got.HasTitle, got.Title, "Example Test")
+	}
+	if !got.HasDescription || got.Description != "Short description" {
+		t.Errorf("description = (%v, %q), want (true, %q)", got.HasDescription, got.Description, "Short description")
+	}
+	if !got.HasH1 {
+		t.Error("has_h1 = false, want true")
+	}
+}
+
+// Ни один из SEO-тегов не задан: флаги false, соответствующие строки пустые.
+func TestAnalyzeSEOTagsMissing(t *testing.T) {
+	srv, url := serveHTML(t, `<html><head></head><body><p>no seo here</p></body></html>`)
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        url,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	got := requireSinglePage(t, decodeReport(t, data)).SEO
+	if got.HasTitle || got.HasDescription || got.HasH1 {
+		t.Errorf("flags = (%v, %v, %v), want all false", got.HasTitle, got.HasDescription, got.HasH1)
+	}
+	if got.Title != "" || got.Description != "" {
+		t.Errorf("texts = (%q, %q), want both empty", got.Title, got.Description)
+	}
+}
+
+// HTML-сущности в тегах раскодируются в человекочитаемый текст:
+// & → &, &#38; → &, < → <.
+func TestAnalyzeSEODecodesHTMLEntities(t *testing.T) {
+	srv, url := serveHTML(t, `<html><head>
+		<title>Fish & Chips &#38; More</title>
+		<meta name="description" content="Tom & Jerry <3">
+	</head><body><h1>A & B</h1></body></html>`)
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        url,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	got := requireSinglePage(t, decodeReport(t, data)).SEO
+	if got.Title != "Fish & Chips & More" {
+		t.Errorf("title = %q, want %q", got.Title, "Fish & Chips & More")
+	}
+	if got.Description != "Tom & Jerry <3" {
+		t.Errorf("description = %q, want %q", got.Description, "Tom & Jerry <3")
+	}
+	if !got.HasH1 {
+		t.Error("has_h1 = false, want true")
+	}
+}

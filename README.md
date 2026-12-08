@@ -1,6 +1,6 @@
 # Парсер сайтов (Go)
 
-[![hexlet-check](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/hexlet-check.yml/badge.svg)](https://github.com/VictoriscominG/go-from-scratch-project-316/actions) [![CI](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/ci.yml/badge.svg)](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/ci.yml)
+[![hexlet-check](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/hexlet-check.yml/badge.svg)](https://github.com/VictoriscominG/go-from-scratch-project-316/actions) [![CI](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/ci.yml/badge.svg)](https://github.com/VictoriscominG/go-from-scratch-project-316/actions/workflows/ci.yml) [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=VictoriscominG_go-from-scratch-project-316&metric=coverage)](https://sonarcloud.io/summary/new_code?id=VictoriscominG_go-from-scratch-project-316)
 
 Консольный парсер сайтов на Go: обходит страницы, проверяет ссылки и статические
 файлы, собирает SEO-метрики и формирует JSON-отчёт.
