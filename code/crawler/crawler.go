@@ -66,34 +66,72 @@ type Report struct {
 	Pages       []PageResult `json:"pages"`
 }
 
-// limiter ограничивает скорость запросов: либо RPS, либо фиксированная задержка.
+// limiter ограничивает частоту HTTP-запросов на уровне всего процесса: соседние
+// запросы (из любых воркеров) разделены интервалом, соответствующим либо
+// целевому RPS, либо фиксированной задержке. Нулевой интервал означает
+// отсутствие ограничения. Тип потокобезопасен.
 type limiter struct {
 	mu       sync.Mutex
 	interval time.Duration
 	next     time.Time
+	now      func() time.Time
+	sleep    func(context.Context, time.Duration) error
 }
 
+// newLimiter создаёт ограничитель по фиксированной задержке и целевому RPS.
+// Приоритет имеет RPS: если он задан (> 0), задержка игнорируется.
 func newLimiter(delay time.Duration, rps int) *limiter {
-	switch {
-	case rps > 0:
-		return &limiter{interval: time.Second / time.Duration(rps)}
-	default:
-		return &limiter{interval: delay}
+	return newLimiterWithClock(delay, rps, time.Now, sleepContext)
+}
+
+// newLimiterWithClock позволяет подменить источник времени и функцию ожидания.
+// Используется в тестах для детерминированной проверки интервалов.
+func newLimiterWithClock(delay time.Duration, rps int, now func() time.Time, sleep func(context.Context, time.Duration) error) *limiter {
+	interval := delay
+	if rps > 0 {
+		interval = time.Second / time.Duration(rps)
+	}
+	return &limiter{interval: interval, now: now, sleep: sleep}
+}
+
+// sleepContext ждёт заданное время и немедленно просыпается при отмене контекста.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
-func (l *limiter) wait() {
+// acquire резервирует следующий слот под запрос и ждёт до его наступления.
+// Вызов потокобезопасен и учитывает общий график запросов, поэтому интервалы
+// соблюдаются для всего процесса целиком. Возвращает ошибку контекста, если
+// ожидание было прервано отменой.
+func (l *limiter) acquire(ctx context.Context) error {
 	if l == nil || l.interval <= 0 {
-		return
+		return ctx.Err()
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	if l.next.After(now) {
-		time.Sleep(l.next.Sub(now))
-		now = time.Now()
+	now := l.now()
+	slot := l.next
+	if slot.Before(now) {
+		slot = now
 	}
-	l.next = now.Add(l.interval)
+	l.next = slot.Add(l.interval)
+	l.mu.Unlock()
+
+	if delay := slot.Sub(now); delay > 0 {
+		if err := l.sleep(ctx, delay); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 // crawler хранит состояние обхода: клиент, опции и отчёт.
@@ -266,10 +304,9 @@ func (c *crawler) fetch(ctx context.Context, pageURL string) (int, []byte, error
 			case <-time.After(c.opts.Timeout):
 			}
 		}
-		if err := ctx.Err(); err != nil {
+		if err := c.limiter.acquire(ctx); err != nil {
 			return 0, nil, err
 		}
-		c.limiter.wait()
 
 		status, body, err := c.attempt(ctx, pageURL)
 		if err == nil {
@@ -332,6 +369,10 @@ func (c *crawler) findBrokenLinks(ctx context.Context, pageURL string, body []by
 // Второе значение true означает, что ресурс недоступен (4xx/5xx или ошибка сети).
 // Способ проверки (HEAD/GET) не влияет на итог: важно лишь, получен ли успешный ответ.
 func (c *crawler) checkLink(ctx context.Context, linkURL string) (BrokenLink, bool) {
+	if err := c.limiter.acquire(ctx); err != nil {
+		// Проверка прервана отменой контекста — ссылку не считаем битой.
+		return BrokenLink{}, false
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
 

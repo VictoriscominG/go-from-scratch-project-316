@@ -632,3 +632,102 @@ func TestAnalyzeCancellationReturnsPartialReport(t *testing.T) {
 		t.Errorf("page url = %q, want start page", report.Pages[0].URL)
 	}
 }
+
+// Ограничение скорости не меняет содержимое отчёта: набор страниц и их статусы
+// совпадают при обходе с задержкой и без неё, таймаутов не возникает.
+func TestAnalyzeThrottlingKeepsReportConsistent(t *testing.T) {
+	site := map[string]string{
+		"http://site.test/":  `<a href="/a">a</a>`,
+		"http://site.test/a": `<a href="/b">b</a>`,
+		"http://site.test/b": `leaf`,
+	}
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		body, ok := site[req.URL.String()]
+		if !ok {
+			return htmlResponse(http.StatusNotFound, ""), nil
+		}
+		return htmlResponse(http.StatusOK, body), nil
+	})
+
+	run := func(delay time.Duration) crawler.Report {
+		data, err := crawler.Analyze(context.Background(), crawler.Options{
+			URL:        "http://site.test/",
+			Depth:      4,
+			Delay:      delay,
+			HTTPClient: client,
+		})
+		if err != nil {
+			t.Fatalf("Analyze(delay=%v) error: %v", delay, err)
+		}
+		return decodeReport(t, data)
+	}
+
+	limited := run(5 * time.Millisecond)
+	unlimited := run(0)
+
+	if len(limited.Pages) != len(unlimited.Pages) {
+		t.Fatalf("limited pages = %d, unlimited pages = %d", len(limited.Pages), len(unlimited.Pages))
+	}
+	limitedURLs := pageURLSet(limited.Pages)
+	unlimitedURLs := pageURLSet(unlimited.Pages)
+	if len(limitedURLs) != len(unlimitedURLs) {
+		t.Fatalf("page sets differ: %v vs %v", limitedURLs, unlimitedURLs)
+	}
+	for url := range unlimitedURLs {
+		if _, ok := limitedURLs[url]; !ok {
+			t.Errorf("limited run missing page %q", url)
+		}
+	}
+	for _, p := range limited.Pages {
+		if p.Status != "ok" {
+			t.Errorf("page %q status = %q, want ok (no timeouts under throttle)", p.URL, p.Status)
+		}
+	}
+}
+
+// С настроенной задержкой соседние HTTP-запросы (включая проверку ссылок)
+// разделены интервалом не меньше заданного. Тест использует реальные часы,
+// поэтому проверяется с небольшим допуском.
+func TestAnalyzeDelaySpacesHTTPRequests(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		times []time.Time
+	)
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		switch req.URL.Path {
+		case "/":
+			return htmlResponse(http.StatusOK, `<a href="/a">a</a>`), nil
+		case "/a":
+			return htmlResponse(http.StatusOK, `<a href="/b">b</a>`), nil
+		default:
+			return htmlResponse(http.StatusOK, "leaf"), nil
+		}
+	})
+
+	const (
+		delay     = 15 * time.Millisecond
+		tolerance = 5 * time.Millisecond
+	)
+	if _, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      4,
+		Delay:      delay,
+		HTTPClient: client,
+	}); err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) < 4 {
+		t.Fatalf("requests = %d, want >= 4", len(times))
+	}
+	for i := 1; i < len(times); i++ {
+		if gap := times[i].Sub(times[i-1]); gap < delay-tolerance {
+			t.Errorf("gap[%d] = %v, want >= %v", i, gap, delay)
+		}
+	}
+}
