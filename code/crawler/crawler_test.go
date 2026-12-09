@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -267,6 +269,7 @@ func TestAnalyzeDetectsBrokenLinks(t *testing.T) {
 
 	data, err := crawler.Analyze(context.Background(), crawler.Options{
 		URL:        srv.URL,
+		Depth:      1, // только стартовая страница: проверяем битые ссылки на ней
 		HTTPClient: srv.Client(),
 	})
 	if err != nil {
@@ -415,5 +418,217 @@ func TestAnalyzeSEODecodesHTMLEntities(t *testing.T) {
 	}
 	if !got.HasH1 {
 		t.Error("has_h1 = false, want true")
+	}
+}
+
+// htmlResponse собирает http.Response с HTML-телом и заданным статусом.
+func htmlResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+// pageURLSet возвращает множество URL страниц отчёта.
+func pageURLSet(pages []crawler.PageResult) map[string]struct{} {
+	set := make(map[string]struct{}, len(pages))
+	for _, p := range pages {
+		set[p.URL] = struct{}{}
+	}
+	return set
+}
+
+// Глубина обхода ограничивает число уровней: стартовая страница — depth 0, её
+// прямые ссылки — depth 1 и так далее. Параметр Depth задаёт число уровней,
+// поэтому Depth = 1 обходит только стартовую страницу.
+func TestAnalyzeRespectsDepthLimit(t *testing.T) {
+	site := map[string]string{
+		"http://site.test/":  `<a href="/a">a</a><a href="/b">b</a>`,
+		"http://site.test/a": `<a href="/c">c</a>`,
+		"http://site.test/b": `leaf`,
+		"http://site.test/c": `leaf`,
+	}
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		body, ok := site[req.URL.String()]
+		if !ok {
+			return htmlResponse(http.StatusNotFound, ""), nil
+		}
+		return htmlResponse(http.StatusOK, body), nil
+	})
+
+	tests := []struct {
+		depth int
+		want  []string
+	}{
+		{depth: 1, want: []string{"http://site.test/"}},
+		{depth: 2, want: []string{"http://site.test/", "http://site.test/a", "http://site.test/b"}},
+		{depth: 3, want: []string{"http://site.test/", "http://site.test/a", "http://site.test/b", "http://site.test/c"}},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("depth=%d", tt.depth), func(t *testing.T) {
+			data, err := crawler.Analyze(context.Background(), crawler.Options{
+				URL:        "http://site.test/",
+				Depth:      tt.depth,
+				HTTPClient: client,
+			})
+			if err != nil {
+				t.Fatalf("Analyze() error: %v", err)
+			}
+			got := pageURLSet(decodeReport(t, data).Pages)
+			if len(got) != len(tt.want) {
+				t.Fatalf("pages = %v, want %v", got, tt.want)
+			}
+			for _, url := range tt.want {
+				if _, ok := got[url]; !ok {
+					t.Errorf("missing page %q in %v", url, got)
+				}
+			}
+		})
+	}
+}
+
+// Поле depth в записи страницы отражает расстояние от стартового URL.
+func TestAnalyzeReportsPageDepth(t *testing.T) {
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/":
+			return htmlResponse(http.StatusOK, `<a href="/a">a</a>`), nil
+		case "/a":
+			return htmlResponse(http.StatusOK, `<a href="/b">b</a>`), nil
+		default:
+			return htmlResponse(http.StatusOK, "ok"), nil
+		}
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      3,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	want := map[string]int{
+		"http://site.test/":  0,
+		"http://site.test/a": 1,
+		"http://site.test/b": 2,
+	}
+	pages := decodeReport(t, data).Pages
+	if len(pages) != len(want) {
+		t.Fatalf("len(pages) = %d, want %d", len(pages), len(want))
+	}
+	for _, p := range pages {
+		w, ok := want[p.URL]
+		if !ok {
+			t.Errorf("unexpected page %q", p.URL)
+			continue
+		}
+		if p.Depth != w {
+			t.Errorf("page %q depth = %d, want %d", p.URL, p.Depth, w)
+		}
+	}
+}
+
+// Ссылки на внешние домены не обходятся как страницы, но проверяются на
+// доступность. В pages попадают только страницы исходного домена.
+func TestAnalyzeSkipsExternalDomain(t *testing.T) {
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Hostname() {
+		case "site.test":
+			if req.URL.Path == "/" {
+				return htmlResponse(http.StatusOK,
+					`<a href="/one">1</a><a href="/two">2</a><a href="http://external.test/x">ext</a>`), nil
+			}
+			return htmlResponse(http.StatusOK, "ok"), nil
+		case "external.test":
+			return htmlResponse(http.StatusOK, "external"), nil
+		}
+		return htmlResponse(http.StatusNotFound, ""), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      3,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	report := decodeReport(t, data)
+	got := pageURLSet(report.Pages)
+	if len(report.Pages) != 3 {
+		t.Fatalf("len(pages) = %d (%v), want 3 internal pages", len(report.Pages), got)
+	}
+	for _, url := range []string{"http://site.test/", "http://site.test/one", "http://site.test/two"} {
+		if _, ok := got[url]; !ok {
+			t.Errorf("missing internal page %q", url)
+		}
+	}
+	if _, ok := got["http://external.test/x"]; ok {
+		t.Error("external page must not be crawled into pages")
+	}
+}
+
+// Дубликаты ссылок в исходном HTML не приводят к повторным записям страницы.
+func TestAnalyzeDeduplicatesPages(t *testing.T) {
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/" {
+			return htmlResponse(http.StatusOK,
+				`<a href="/dup">1</a><a href="/dup">2</a><a href="/dup">3</a>`), nil
+		}
+		return htmlResponse(http.StatusOK, "ok"), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      2,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	count := 0
+	for _, p := range decodeReport(t, data).Pages {
+		if p.URL == "http://site.test/dup" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("page /dup appears %d times, want 1", count)
+	}
+}
+
+// При отмене контекста Analyze не возвращает ошибку и отдаёт валидный JSON с уже
+// собранными страницами.
+func TestAnalyzeCancellationReturnsPartialReport(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var once sync.Once
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		once.Do(cancel)
+		if req.URL.Path == "/" {
+			return htmlResponse(http.StatusOK, `<a href="/next">n</a>`), nil
+		}
+		return htmlResponse(http.StatusOK, "ok"), nil
+	})
+
+	data, err := crawler.Analyze(ctx, crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      3,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() must not fail on cancellation: %v", err)
+	}
+
+	report := decodeReport(t, data) // ошибка разбора означала бы невалидный JSON
+	if len(report.Pages) != 1 {
+		t.Fatalf("len(pages) = %d, want 1 (start page collected before cancel)", len(report.Pages))
+	}
+	if report.Pages[0].URL != "http://site.test/" {
+		t.Errorf("page url = %q, want start page", report.Pages[0].URL)
 	}
 }

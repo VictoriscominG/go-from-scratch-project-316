@@ -38,7 +38,7 @@ type Options struct {
 	HTTPClient  *http.Client
 }
 
-// PageResult — результат обработки одной страницы.
+// PageResult результат обработки одной страницы.
 type PageResult struct {
 	URL          string       `json:"url"`
 	Depth        int          `json:"depth"`
@@ -50,15 +50,15 @@ type PageResult struct {
 	DiscoveredAt string       `json:"discovered_at"`
 }
 
-// BrokenLink — ссылка на странице, целевой ресурс которой недоступен:
-// HTTP 4xx/5xx (заполнен StatusCode) или сетевая ошибка (заполнен Error).
+// BrokenLink ссылка на странице, целевой ресурс которой недоступен:
+// HTTP 4xx/5xx заполняет StatusCode, сетевая ошибка заполняет Error.
 type BrokenLink struct {
 	URL        string `json:"url"`
 	StatusCode int    `json:"status_code,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
 
-// Report — черновой JSON-отчёт по обходу.
+// Report черновой JSON-отчёт по обходу.
 type Report struct {
 	RootURL     string       `json:"root_url"`
 	Depth       int          `json:"depth"`
@@ -104,7 +104,7 @@ type crawler struct {
 	report  Report
 }
 
-// Analyze — тонкая точка входа: валидирует опции, запускает обход и возвращает JSON-отчёт.
+// Analyze тонкая точка входа: валидирует опции, запускает обход и возвращает JSON-отчёт.
 func Analyze(ctx context.Context, opts Options) ([]byte, error) {
 	opts = opts.withDefaults()
 	if err := opts.validate(); err != nil {
@@ -127,7 +127,7 @@ func Analyze(ctx context.Context, opts Options) ([]byte, error) {
 	return c.marshal()
 }
 
-// withDefaults заполняет нулевые значения опций разумными значениями по умолчанию.
+// withDefaults заполняет нулевые значения опций значениями по умолчанию.
 func (o Options) withDefaults() Options {
 	if o.Depth <= 0 {
 		o.Depth = defaultDepth
@@ -164,12 +164,71 @@ func (o Options) validate() error {
 	return nil
 }
 
+// run выполняет обход страниц в ширину (BFS) от стартового URL.
+//
+// Глубина страницы — расстояние от стартового URL: стартовая имеет depth = 0,
+// её прямые ссылки — depth = 1 и так далее. Параметр Depth задаёт максимальное
+// число уровней обхода, поэтому при Depth = 1 обходится только стартовая
+// страница. Переходы выполняются только внутри исходного домена; каждая
+// страница попадает в отчёт не более одного раза. При отмене контекста обход
+// прерывается, а уже собранные страницы сохраняются в отчёте.
 func (c *crawler) run(ctx context.Context) error {
-	status, body, fetchErr := c.fetch(ctx, c.opts.URL)
+	base, err := neturl.Parse(c.opts.URL)
+	if err != nil {
+		return fmt.Errorf("invalid url %q: %w", c.opts.URL, err)
+	}
+	baseHost := strings.ToLower(base.Hostname())
 
+	type item struct {
+		url   string
+		depth int
+	}
+
+	queue := []item{{url: c.opts.URL}}
+	visited := map[string]struct{}{c.opts.URL: {}}
+
+	for len(queue) > 0 {
+		if ctx.Err() != nil {
+			break
+		}
+		cur := queue[0]
+		queue = queue[1:]
+
+		status, body, fetchErr := c.fetch(ctx, cur.url)
+		if fetchErr != nil && ctx.Err() != nil {
+			// Обход отменён во время запроса — не добавляем незавершённую страницу.
+			break
+		}
+
+		c.report.Pages = append(c.report.Pages, c.buildPage(ctx, cur.url, cur.depth, status, body, fetchErr))
+
+		if fetchErr != nil || status < 200 || status >= 400 {
+			continue
+		}
+		for _, link := range extractPageLinks(cur.url, body) {
+			if !sameHost(baseHost, link) {
+				continue
+			}
+			if _, seen := visited[link]; seen {
+				continue
+			}
+			next := cur.depth + 1
+			if next >= c.opts.Depth {
+				continue
+			}
+			visited[link] = struct{}{}
+			queue = append(queue, item{url: link, depth: next})
+		}
+	}
+	return nil
+}
+
+// buildPage формирует запись отчёта по одной странице: статус, SEO-метрики и
+// список битых ссылок.
+func (c *crawler) buildPage(ctx context.Context, pageURL string, depth, status int, body []byte, fetchErr error) PageResult {
 	page := PageResult{
-		URL:          c.opts.URL,
-		Depth:        0,
+		URL:          pageURL,
+		Depth:        depth,
 		BrokenLinks:  []BrokenLink{},
 		DiscoveredAt: time.Now().UTC().Format(time.RFC3339),
 	}
@@ -181,16 +240,14 @@ func (c *crawler) run(ctx context.Context) error {
 		page.HTTPStatus = status
 		page.Status = "ok"
 		page.SEO = extractSEO(body)
-		page.BrokenLinks = c.findBrokenLinks(ctx, c.opts.URL, body)
+		page.BrokenLinks = c.findBrokenLinks(ctx, pageURL, body)
 	default:
 		page.HTTPStatus = status
 		page.Status = "error"
 		page.Error = fmt.Sprintf("unexpected http status: %d", status)
 		page.SEO = extractSEO(body)
 	}
-
-	c.report.Pages = append(c.report.Pages, page)
-	return nil
+	return page
 }
 
 // fetch выполняет GET-запрос с повторными попытками и учётом лимита скорости.
@@ -225,8 +282,6 @@ func (c *crawler) fetch(ctx context.Context, pageURL string) (int, []byte, error
 }
 
 // attempt выполняет один GET-запрос и читает тело ответа.
-// Гарантированно закрывает тело ответа
-// через defer на любом пути выхода — включая ранние return при ошибках.
 func (c *crawler) attempt(ctx context.Context, pageURL string) (int, []byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
@@ -300,11 +355,25 @@ func (c *crawler) checkLink(ctx context.Context, linkURL string) (BrokenLink, bo
 	return BrokenLink{}, false
 }
 
-// extractLinks возвращает абсолютные уникальные http(s)-ссылки, найденные в HTML.
+// extractLinks возвращает абсолютные уникальные http(s)-ссылки (href и src),
+// найденные в HTML. Используется для проверки ссылок на доступность.
 // Относительные адреса разрешаются относительно pageURL. Ссылки с пустыми
 // значениями и неподдерживаемыми схемами (mailto:, javascript:, tel:, data:)
 // игнорируются, а «якоря» на ту же страницу не считаются отдельным ресурсом.
 func extractLinks(pageURL string, body []byte) []string {
+	return collectLinks(pageURL, body, false)
+}
+
+// extractPageLinks возвращает только навигационные ссылки <a href>, которые
+// имеет смысл обходить как отдельные страницы (без src у картинок, скриптов и
+// стилей). Они определяют переходы при обходе по глубине.
+func extractPageLinks(pageURL string, body []byte) []string {
+	return collectLinks(pageURL, body, true)
+}
+
+// collectLinks обходит DOM и собирает уникальные абсолютные http(s)-ссылки.
+// При anchorsOnly берутся лишь href у элементов <a>.
+func collectLinks(pageURL string, body []byte, anchorsOnly bool) []string {
 	base, err := neturl.Parse(pageURL)
 	if err != nil {
 		return nil
@@ -320,7 +389,14 @@ func extractLinks(pageURL string, body []byte) []string {
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
-			for _, attr := range []string{"href", "src"} {
+			attrs := []string{"href", "src"}
+			if anchorsOnly {
+				attrs = nil
+				if n.Data == "a" {
+					attrs = []string{"href"}
+				}
+			}
+			for _, attr := range attrs {
 				if abs, ok := resolveLink(base, attrValue(n, attr)); ok {
 					if _, dup := seen[abs]; !dup {
 						seen[abs] = struct{}{}
@@ -372,6 +448,18 @@ func resolveLink(base *neturl.URL, raw string) (string, bool) {
 	}
 	abs.Fragment = ""
 	return abs.String(), true
+}
+
+// sameHost сообщает, относится ли ссылка к тому же домену (имени хоста), что и
+// стартовый URL. Сравнение идёт без учёта регистра и порта, поэтому переходы на
+// внешние домены не выполняются, хотя такие ссылки по-прежнему проверяются на
+// доступность при анализе страницы.
+func sameHost(baseHost, raw string) bool {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.ToLower(u.Hostname()) == baseHost
 }
 
 func (c *crawler) marshal() ([]byte, error) {
