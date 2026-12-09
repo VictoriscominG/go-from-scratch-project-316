@@ -7,12 +7,9 @@ import (
 	"github.com/PuerkitoBio/goquery"
 )
 
-// SEO — базовые SEO-показатели страницы: наличие и содержимое ключевых
-// тегов title, meta[name=description] и h1.
-//
-// Поля has_* отражают факт обнаружения соответствующего тега, а текстовые
-// поля содержат очищенный человекочитаемый текст. Если элемент отсутствует,
-// флаг has_* равен false, а соответствующее текстовое поле пусто.
+// SEO — базовые SEO-теги страницы: title, description и h1.
+// has_* показывают, нашли ли тег. Текст уже очищен. Если тега нет, флаг false,
+// а текст пустой.
 type SEO struct {
 	HasTitle       bool   `json:"has_title"`
 	Title          string `json:"title"`
@@ -21,12 +18,8 @@ type SEO struct {
 	HasH1          bool   `json:"has_h1"`
 }
 
-// extractSEO разбирает HTML-документ и извлекает базовые SEO-теги.
-//
-// Способ разбора не влияет на форму результата: возвращается всегда один и
-// тот же набор полей. Текстовые значения нормализуются (схлопывание пробелов
-// и обрезка краёв), а HTML-сущности раскодируются парсером (например,
-// последовательность & превращается в одиночный символ &).
+// extractSEO разбирает HTML и вытаскивает title, description и h1.
+// Текст чистим от лишних пробелов, HTML-сущности раскодируются (например & → &).
 func extractSEO(body []byte) SEO {
 	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
 	if err != nil {
@@ -40,7 +33,7 @@ func extractSEO(body []byte) SEO {
 	return seo
 }
 
-// extractTitle извлекает тег <title>: флаг наличия и очищенный текст.
+// extractTitle достаёт <title>: нашли ли и сам текст.
 func extractTitle(doc *goquery.Document) (bool, string) {
 	title := doc.Find("title").First()
 	if title.Length() == 0 {
@@ -49,8 +42,8 @@ func extractTitle(doc *goquery.Document) (bool, string) {
 	return true, cleanText(title.Text())
 }
 
-// extractDescription извлекает содержимое <meta name="description">.
-// Имя тега сравнивается без учёта регистра и лишних пробелов.
+// extractDescription достаёт <meta name="description">.
+// Имя тега сверяем без учёта регистра и лишних пробелов.
 func extractDescription(doc *goquery.Document) (bool, string) {
 	var (
 		found   bool
@@ -69,14 +62,13 @@ func extractDescription(doc *goquery.Document) (bool, string) {
 	return found, content
 }
 
-// extractH1 сообщает, присутствует ли на странице тег <h1>.
+// extractH1 говорит, есть ли на странице <h1>.
 func extractH1(doc *goquery.Document) bool {
 	return doc.Find("h1").Length() > 0
 }
 
-// cleanText приводит текст к человекочитаемому виду: обрезает пробелы по краям
-// и схлопывает любые последовательности пробельных символов (включая переводы
-// строк и табы) в один пробел.
+// cleanText убирает пробелы по краям и заменяет любые пробельные
+// последовательности (пробелы, табы, переводы строк) на один пробел.
 func cleanText(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }

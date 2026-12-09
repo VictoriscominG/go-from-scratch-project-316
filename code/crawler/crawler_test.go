@@ -17,21 +17,20 @@ import (
 	"code/code/crawler"
 )
 
-// roundTripFunc — адаптер, позволяющий заменить транспорт http.Client обычной
-// функцией. Благодаря ему HTTP-логику краулера можно тестировать без реальных
-// сетевых вызовов: клиент передаётся в Analyze через Options.HTTPClient.
+// roundTripFunc — обёртка, чтобы подсунуть свой транспорт в http.Client.
+// Так тестируем HTTP без реальной сети.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-// fakeClient собирает http.Client с подменённым транспортом.
+// fakeClient делает http.Client с подменённым транспортом.
 func fakeClient(fn roundTripFunc) *http.Client {
 	return &http.Client{Transport: fn}
 }
 
-// decodeReport разбирает JSON-отчёт, возвращённый Analyze.
+// decodeReport разбирает JSON-отчёт.
 func decodeReport(t *testing.T, data []byte) crawler.Report {
 	t.Helper()
 	var report crawler.Report
@@ -41,7 +40,7 @@ func decodeReport(t *testing.T, data []byte) crawler.Report {
 	return report
 }
 
-// requireSinglePage проверяет, что в отчёте ровно одна страница, и возвращает её.
+// requireSinglePage проверяет, что страница ровно одна, и возвращает её.
 func requireSinglePage(t *testing.T, report crawler.Report) crawler.PageResult {
 	t.Helper()
 	if len(report.Pages) != 1 {
@@ -50,7 +49,7 @@ func requireSinglePage(t *testing.T, report crawler.Report) crawler.PageResult {
 	return report.Pages[0]
 }
 
-// Успешный ответ 200 OK: краулер помечает страницу как ok.
+// 200 OK — страница помечена как ok.
 func TestAnalyzeSuccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -89,7 +88,7 @@ func TestAnalyzeSuccess(t *testing.T) {
 	}
 }
 
-// Невалидный статус 404: ответ получен, но это не успех.
+// 404 — ответ есть, но это не успех.
 func TestAnalyzeNotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
@@ -116,7 +115,7 @@ func TestAnalyzeNotFound(t *testing.T) {
 	}
 }
 
-// Серверная ошибка 500: краулер делает повторные попытки и сообщает об ошибке.
+// 500 — краулер повторяет запрос и в итоге пишет ошибку.
 func TestAnalyzeServerErrorRetries(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,8 +146,8 @@ func TestAnalyzeServerErrorRetries(t *testing.T) {
 	}
 }
 
-// Сетевой сбой: транспорт клиента возвращает ошибку вместо ответа.
-// Ошибка должна попасть в отчёт, а не быть возвращена как ошибка Analyze.
+// Сбой сети: клиент отдаёт ошибку вместо ответа.
+// Ошибка идёт в отчёт, а не наружу из Analyze.
 func TestAnalyzeNetworkError(t *testing.T) {
 	client := fakeClient(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("connection refused")
@@ -171,7 +170,7 @@ func TestAnalyzeNetworkError(t *testing.T) {
 	}
 }
 
-// Таймаут: транспорт ждёт отмены контекста запроса, что имитирует зависание.
+// Таймаут: транспорт ждёт отмены контекста запроса — так изображаем зависание.
 func TestAnalyzeTimeout(t *testing.T) {
 	client := fakeClient(func(req *http.Request) (*http.Response, error) {
 		<-req.Context().Done()
@@ -196,7 +195,7 @@ func TestAnalyzeTimeout(t *testing.T) {
 	}
 }
 
-// Проверяем, что опции прокидываются в HTTP-запрос: User-Agent и Accept.
+// Проверяем, что настройки попадают в запрос: User-Agent и Accept.
 func TestAnalyzeSendsConfiguredHeaders(t *testing.T) {
 	var gotUserAgent, gotAccept string
 	client := fakeClient(func(req *http.Request) (*http.Response, error) {
@@ -225,7 +224,7 @@ func TestAnalyzeSendsConfiguredHeaders(t *testing.T) {
 	}
 }
 
-// Валидация входа: некорректный URL возвращает ошибку до любых запросов.
+// Плохой URL — ошибка ещё до запросов.
 func TestAnalyzeValidation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -245,7 +244,7 @@ func TestAnalyzeValidation(t *testing.T) {
 }
 
 // На странице есть рабочая ссылка, битая (404), mailto, пустая и якорь.
-// В отчёте должна остаться только битая — остальное либо доступно, либо игнорируется.
+// В отчёт должна попасть только битая.
 func TestAnalyzeDetectsBrokenLinks(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +268,7 @@ func TestAnalyzeDetectsBrokenLinks(t *testing.T) {
 
 	data, err := crawler.Analyze(context.Background(), crawler.Options{
 		URL:        srv.URL,
-		Depth:      1, // только стартовая страница: проверяем битые ссылки на ней
+		Depth:      1, // только стартовая страница
 		HTTPClient: srv.Client(),
 	})
 	if err != nil {
@@ -292,8 +291,7 @@ func TestAnalyzeDetectsBrokenLinks(t *testing.T) {
 	}
 }
 
-// Ссылка на недоступный хост: сетевая ошибка попадает в поле Error,
-// поле status_code остаётся пустым. Тест не зависит от метода запроса.
+// Ссылка на недоступный хост: ошибка сети идёт в Error, status_code пустой.
 func TestAnalyzeBrokenLinkNetworkError(t *testing.T) {
 	pageHTML := `<html><body><a href="http://cdn.example.test/app.js">script</a></body></html>`
 
@@ -332,9 +330,8 @@ func TestAnalyzeBrokenLinkNetworkError(t *testing.T) {
 	}
 }
 
-// serveHTML поднимает тестовый сервер, который на любой запрос отдаёт
-// переданный HTML с кодом 200. Сервер автоматически закрывается по завершении
-// теста. Возвращает сам сервер и его URL.
+// serveHTML поднимает тестовый сервер, который на всё отдаёт заданный HTML с 200.
+// Сервер закроется сам после теста. Возвращает сервер и его URL.
 func serveHTML(t *testing.T, html string) (*httptest.Server, string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -345,7 +342,7 @@ func serveHTML(t *testing.T, html string) (*httptest.Server, string) {
 	return srv, srv.URL
 }
 
-// Все три SEO-тега присутствуют: флаги true, тексты очищены от лишних пробелов.
+// Все три SEO-тега есть: флаги true, тексты без лишних пробелов.
 func TestAnalyzeSEOAllTagsPresent(t *testing.T) {
 	srv, url := serveHTML(t, `<html><head>
 		<title>  Example   Test  </title>
@@ -372,7 +369,7 @@ func TestAnalyzeSEOAllTagsPresent(t *testing.T) {
 	}
 }
 
-// Ни один из SEO-тегов не задан: флаги false, соответствующие строки пустые.
+// SEO-тегов нет: флаги false, строки пустые.
 func TestAnalyzeSEOTagsMissing(t *testing.T) {
 	srv, url := serveHTML(t, `<html><head></head><body><p>no seo here</p></body></html>`)
 
@@ -393,8 +390,7 @@ func TestAnalyzeSEOTagsMissing(t *testing.T) {
 	}
 }
 
-// HTML-сущности в тегах раскодируются в человекочитаемый текст:
-// & → &, &#38; → &, < → <.
+// HTML-сущности раскодируются: & → &, &#38; → &, < → <.
 func TestAnalyzeSEODecodesHTMLEntities(t *testing.T) {
 	srv, url := serveHTML(t, `<html><head>
 		<title>Fish & Chips &#38; More</title>
@@ -421,7 +417,7 @@ func TestAnalyzeSEODecodesHTMLEntities(t *testing.T) {
 	}
 }
 
-// htmlResponse собирает http.Response с HTML-телом и заданным статусом.
+// htmlResponse делает http.Response с HTML-телом и заданным статусом.
 func htmlResponse(status int, body string) *http.Response {
 	return &http.Response{
 		StatusCode: status,
@@ -430,7 +426,7 @@ func htmlResponse(status int, body string) *http.Response {
 	}
 }
 
-// pageURLSet возвращает множество URL страниц отчёта.
+// pageURLSet собирает URL страниц в множество.
 func pageURLSet(pages []crawler.PageResult) map[string]struct{} {
 	set := make(map[string]struct{}, len(pages))
 	for _, p := range pages {
@@ -439,9 +435,8 @@ func pageURLSet(pages []crawler.PageResult) map[string]struct{} {
 	return set
 }
 
-// Глубина обхода ограничивает число уровней: стартовая страница — depth 0, её
-// прямые ссылки — depth 1 и так далее. Параметр Depth задаёт число уровней,
-// поэтому Depth = 1 обходит только стартовую страницу.
+// Глубина задаёт число уровней: стартовая — depth 0, её ссылки — depth 1.
+// Поэтому Depth = 1 берёт только стартовую страницу.
 func TestAnalyzeRespectsDepthLimit(t *testing.T) {
 	site := map[string]string{
 		"http://site.test/":  `<a href="/a">a</a><a href="/b">b</a>`,
@@ -488,7 +483,7 @@ func TestAnalyzeRespectsDepthLimit(t *testing.T) {
 	}
 }
 
-// Поле depth в записи страницы отражает расстояние от стартового URL.
+// Поле depth в отчёте — это расстояние от стартовой страницы.
 func TestAnalyzeReportsPageDepth(t *testing.T) {
 	client := fakeClient(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
@@ -531,8 +526,8 @@ func TestAnalyzeReportsPageDepth(t *testing.T) {
 	}
 }
 
-// Ссылки на внешние домены не обходятся как страницы, но проверяются на
-// доступность. В pages попадают только страницы исходного домена.
+// Внешние домены как страницы не обходим, но ссылки проверяем.
+// В pages только страницы своего домена.
 func TestAnalyzeSkipsExternalDomain(t *testing.T) {
 	client := fakeClient(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Hostname() {
@@ -572,7 +567,7 @@ func TestAnalyzeSkipsExternalDomain(t *testing.T) {
 	}
 }
 
-// Дубликаты ссылок в исходном HTML не приводят к повторным записям страницы.
+// Одинаковые ссылки в HTML не дают повторов страницы в отчёте.
 func TestAnalyzeDeduplicatesPages(t *testing.T) {
 	client := fakeClient(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/" {
@@ -602,8 +597,7 @@ func TestAnalyzeDeduplicatesPages(t *testing.T) {
 	}
 }
 
-// При отмене контекста Analyze не возвращает ошибку и отдаёт валидный JSON с уже
-// собранными страницами.
+// Отмена контекста: Analyze не падает и отдаёт валидный JSON с тем, что собрал.
 func TestAnalyzeCancellationReturnsPartialReport(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var once sync.Once
@@ -624,7 +618,7 @@ func TestAnalyzeCancellationReturnsPartialReport(t *testing.T) {
 		t.Fatalf("Analyze() must not fail on cancellation: %v", err)
 	}
 
-	report := decodeReport(t, data) // ошибка разбора означала бы невалидный JSON
+	report := decodeReport(t, data) // упадёт, если JSON битый
 	if len(report.Pages) != 1 {
 		t.Fatalf("len(pages) = %d, want 1 (start page collected before cancel)", len(report.Pages))
 	}
@@ -633,8 +627,7 @@ func TestAnalyzeCancellationReturnsPartialReport(t *testing.T) {
 	}
 }
 
-// Ограничение скорости не меняет содержимое отчёта: набор страниц и их статусы
-// совпадают при обходе с задержкой и без неё, таймаутов не возникает.
+// Задержка не меняет отчёт: страницы и статусы те же, что и без задержки.
 func TestAnalyzeThrottlingKeepsReportConsistent(t *testing.T) {
 	site := map[string]string{
 		"http://site.test/":  `<a href="/a">a</a>`,
@@ -685,9 +678,8 @@ func TestAnalyzeThrottlingKeepsReportConsistent(t *testing.T) {
 	}
 }
 
-// С настроенной задержкой соседние HTTP-запросы (включая проверку ссылок)
-// разделены интервалом не меньше заданного. Тест использует реальные часы,
-// поэтому проверяется с небольшим допуском.
+// С задержкой соседние запросы (и проверка ссылок тоже) идут не чаще заданного.
+// Часы настоящие, поэтому проверяем с небольшим допуском.
 func TestAnalyzeDelaySpacesHTTPRequests(t *testing.T) {
 	var (
 		mu    sync.Mutex
@@ -729,5 +721,229 @@ func TestAnalyzeDelaySpacesHTTPRequests(t *testing.T) {
 		if gap := times[i].Sub(times[i-1]); gap < delay-tolerance {
 			t.Errorf("gap[%d] = %v, want >= %v", i, gap, delay)
 		}
+	}
+}
+
+// sequenceClient отдаёт заданную последовательность статусов: i-й запрос —
+// statuses[i], дальше повторяется последний. Статус 0 — сбой сети.
+// Возвращает клиент и счётчик запросов.
+func sequenceClient(statuses []int) (*http.Client, *int32) {
+	var calls int32
+	client := fakeClient(func(*http.Request) (*http.Response, error) {
+		i := int(atomic.AddInt32(&calls, 1)) - 1
+		if i >= len(statuses) {
+			i = len(statuses) - 1
+		}
+		if statuses[i] == 0 {
+			return nil, errors.New("connection reset by peer")
+		}
+		return htmlResponse(statuses[i], ""), nil
+	})
+	return client, &calls
+}
+
+// Повторы кончились — в отчёте ошибка, а запросов было retries + 1.
+func TestAnalyzeRetriesUntilExhausted(t *testing.T) {
+	client, calls := sequenceClient([]int{500, 500, 500})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      2,
+		RetryBackoff: time.Millisecond,
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "error" {
+		t.Errorf("page.status = %q, want error after exhausting retries", page.Status)
+	}
+	if got := atomic.LoadInt32(calls); got != 3 {
+		t.Errorf("requests = %d, want 3 (retries + 1)", got)
+	}
+}
+
+// Первая попытка упала, вторая прошла — итог успешный.
+func TestAnalyzeRetrySucceedsOnSecondAttempt(t *testing.T) {
+	client, calls := sequenceClient([]int{500, 200})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      2,
+		RetryBackoff: time.Millisecond,
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "ok" || page.HTTPStatus != http.StatusOK {
+		t.Errorf("page = (%q, %d), want ok/200", page.Status, page.HTTPStatus)
+	}
+	if got := atomic.LoadInt32(calls); got != 2 {
+		t.Errorf("requests = %d, want 2 (initial + one retry)", got)
+	}
+}
+
+// 404 не повторяем.
+func TestAnalyzeDoesNotRetryClientErrors(t *testing.T) {
+	client, calls := sequenceClient([]int{http.StatusNotFound})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      3,
+		RetryBackoff: time.Millisecond,
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "error" {
+		t.Errorf("page.status = %q, want error", page.Status)
+	}
+	if got := atomic.LoadInt32(calls); got != 1 {
+		t.Errorf("requests = %d, want 1 (404 must not be retried)", got)
+	}
+}
+
+// 429 — временная ошибка, повторяем.
+func TestAnalyzeRetriesOnTooManyRequests(t *testing.T) {
+	client, calls := sequenceClient([]int{http.StatusTooManyRequests, http.StatusOK})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      2,
+		RetryBackoff: time.Millisecond,
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "ok" {
+		t.Errorf("page.status = %q, want ok after 429 then 200", page.Status)
+	}
+	if got := atomic.LoadInt32(calls); got != 2 {
+		t.Errorf("requests = %d, want 2", got)
+	}
+}
+
+// Сбой сети — временная ошибка, повторяем.
+func TestAnalyzeRetriesOnNetworkError(t *testing.T) {
+	client, calls := sequenceClient([]int{0, http.StatusOK})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      2,
+		RetryBackoff: time.Millisecond,
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if page.Status != "ok" {
+		t.Errorf("page.status = %q, want ok after network error then success", page.Status)
+	}
+	if got := atomic.LoadInt32(calls); got != 2 {
+		t.Errorf("requests = %d, want 2", got)
+	}
+}
+
+// Пауза между попытками не ноль: две паузы дают заметную задержку.
+func TestAnalyzeRetryBackoffIsNonZero(t *testing.T) {
+	const backoff = 30 * time.Millisecond
+	client, _ := sequenceClient([]int{500, 500, http.StatusOK})
+
+	start := time.Now()
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      2,
+		RetryBackoff: backoff,
+		HTTPClient:   client,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	if page := requireSinglePage(t, decodeReport(t, data)); page.Status != "ok" {
+		t.Errorf("page.status = %q, want ok", page.Status)
+	}
+	if elapsed < 2*backoff {
+		t.Errorf("elapsed = %v, want >= %v (two non-zero backoffs)", elapsed, 2*backoff)
+	}
+}
+
+// Отмена контекста сразу прекращает повторы.
+func TestAnalyzeCancellationStopsRetries(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls int32
+	client := fakeClient(func(*http.Request) (*http.Response, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			cancel() // отменяем во время первой попытки
+			return htmlResponse(http.StatusInternalServerError, ""), nil
+		}
+		return htmlResponse(http.StatusOK, ""), nil
+	})
+
+	data, err := crawler.Analyze(ctx, crawler.Options{
+		URL:          "http://site.test/",
+		Retries:      5,
+		RetryBackoff: time.Hour, // если бы повторы шли, тест завис бы
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() must not fail on cancellation: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("requests = %d, want 1 (retries stopped by cancellation)", got)
+	}
+	_ = decodeReport(t, data) // упадёт, если JSON битый
+}
+
+// В битых ссылках виден результат последней попытки.
+func TestAnalyzeBrokenLinkUsesLastAttempt(t *testing.T) {
+	var calls int32
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/" {
+			return htmlResponse(http.StatusOK, `<a href="/flaky">x</a>`), nil
+		}
+		atomic.AddInt32(&calls, 1)
+		return htmlResponse(http.StatusInternalServerError, ""), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:          "http://site.test/",
+		Depth:        1,
+		Retries:      2,
+		RetryBackoff: time.Millisecond,
+		HTTPClient:   client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if len(page.BrokenLinks) != 1 {
+		t.Fatalf("broken_links = %+v, want exactly 1", page.BrokenLinks)
+	}
+	bl := page.BrokenLinks[0]
+	if bl.URL != "http://site.test/flaky" {
+		t.Errorf("broken url = %q, want %q", bl.URL, "http://site.test/flaky")
+	}
+	if !strings.Contains(bl.Error, "500") {
+		t.Errorf("broken link error = %q, want it to mention the last status 500", bl.Error)
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Errorf("flaky requests = %d, want 3 (retries + 1)", got)
 	}
 }

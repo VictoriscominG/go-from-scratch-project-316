@@ -17,28 +17,30 @@ import (
 )
 
 const (
-	defaultDepth       = 10
-	defaultRetries     = 1
-	defaultTimeout     = 15 * time.Second
-	defaultConcurrency = 4
-	defaultUserAgent   = "hexlet-go-crawler"
-	maxBodySize        = 10 << 20
+	defaultDepth        = 10
+	defaultRetries      = 1
+	defaultTimeout      = 15 * time.Second
+	defaultRetryBackoff = 100 * time.Millisecond
+	defaultConcurrency  = 4
+	defaultUserAgent    = "hexlet-go-crawler"
+	maxBodySize         = 10 << 20
 )
 
 type Options struct {
-	URL         string
-	Depth       int
-	Retries     int
-	Delay       time.Duration
-	Timeout     time.Duration
-	RPS         int
-	UserAgent   string
-	Concurrency int
-	IndentJSON  bool
-	HTTPClient  *http.Client
+	URL          string
+	Depth        int
+	Retries      int
+	RetryBackoff time.Duration
+	Delay        time.Duration
+	Timeout      time.Duration
+	RPS          int
+	UserAgent    string
+	Concurrency  int
+	IndentJSON   bool
+	HTTPClient   *http.Client
 }
 
-// PageResult результат обработки одной страницы.
+// PageResult — итог по одной странице.
 type PageResult struct {
 	URL          string       `json:"url"`
 	Depth        int          `json:"depth"`
@@ -50,15 +52,15 @@ type PageResult struct {
 	DiscoveredAt string       `json:"discovered_at"`
 }
 
-// BrokenLink ссылка на странице, целевой ресурс которой недоступен:
-// HTTP 4xx/5xx заполняет StatusCode, сетевая ошибка заполняет Error.
+// BrokenLink — ссылка, которая не открылась. Код ответа пишем в StatusCode,
+// ошибку сети — в Error.
 type BrokenLink struct {
 	URL        string `json:"url"`
 	StatusCode int    `json:"status_code,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
 
-// Report черновой JSON-отчёт по обходу.
+// Report — весь отчёт по обходу.
 type Report struct {
 	RootURL     string       `json:"root_url"`
 	Depth       int          `json:"depth"`
@@ -66,10 +68,8 @@ type Report struct {
 	Pages       []PageResult `json:"pages"`
 }
 
-// limiter ограничивает частоту HTTP-запросов на уровне всего процесса: соседние
-// запросы (из любых воркеров) разделены интервалом, соответствующим либо
-// целевому RPS, либо фиксированной задержке. Нулевой интервал означает
-// отсутствие ограничения. Тип потокобезопасен.
+// limiter следит, чтобы запросы шли не чаще заданного. Интервал берём из RPS
+// или из задержки. Нулевой интервал — не тормозим.
 type limiter struct {
 	mu       sync.Mutex
 	interval time.Duration
@@ -78,14 +78,12 @@ type limiter struct {
 	sleep    func(context.Context, time.Duration) error
 }
 
-// newLimiter создаёт ограничитель по фиксированной задержке и целевому RPS.
-// Приоритет имеет RPS: если он задан (> 0), задержка игнорируется.
+// newLimiter делает ограничитель. Если задан RPS, он важнее задержки.
 func newLimiter(delay time.Duration, rps int) *limiter {
 	return newLimiterWithClock(delay, rps, time.Now, sleepContext)
 }
 
-// newLimiterWithClock позволяет подменить источник времени и функцию ожидания.
-// Используется в тестах для детерминированной проверки интервалов.
+// newLimiterWithClock — то же самое, но часы и паузу можно подменить для тестов.
 func newLimiterWithClock(delay time.Duration, rps int, now func() time.Time, sleep func(context.Context, time.Duration) error) *limiter {
 	interval := delay
 	if rps > 0 {
@@ -94,7 +92,7 @@ func newLimiterWithClock(delay time.Duration, rps int, now func() time.Time, sle
 	return &limiter{interval: interval, now: now, sleep: sleep}
 }
 
-// sleepContext ждёт заданное время и немедленно просыпается при отмене контекста.
+// sleepContext спит d, но просыпается сразу, если контекст отменили.
 func sleepContext(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -109,10 +107,8 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// acquire резервирует следующий слот под запрос и ждёт до его наступления.
-// Вызов потокобезопасен и учитывает общий график запросов, поэтому интервалы
-// соблюдаются для всего процесса целиком. Возвращает ошибку контекста, если
-// ожидание было прервано отменой.
+// acquire ждёт, пока придёт время следующего запроса. Время считаем на весь
+// процесс. Если контекст отменили — вернём его ошибку.
 func (l *limiter) acquire(ctx context.Context) error {
 	if l == nil || l.interval <= 0 {
 		return ctx.Err()
@@ -134,7 +130,7 @@ func (l *limiter) acquire(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// crawler хранит состояние обхода: клиент, опции и отчёт.
+// crawler держит всё для обхода: настройки, клиент, ограничитель и отчёт.
 type crawler struct {
 	opts    Options
 	client  *http.Client
@@ -142,7 +138,7 @@ type crawler struct {
 	report  Report
 }
 
-// Analyze тонкая точка входа: валидирует опции, запускает обход и возвращает JSON-отчёт.
+// Analyze — главная функция: проверяет настройки, обходит сайт и отдаёт JSON-отчёт.
 func Analyze(ctx context.Context, opts Options) ([]byte, error) {
 	opts = opts.withDefaults()
 	if err := opts.validate(); err != nil {
@@ -165,13 +161,16 @@ func Analyze(ctx context.Context, opts Options) ([]byte, error) {
 	return c.marshal()
 }
 
-// withDefaults заполняет нулевые значения опций значениями по умолчанию.
+// withDefaults подставляет значения по умолчанию там, где пусто.
 func (o Options) withDefaults() Options {
 	if o.Depth <= 0 {
 		o.Depth = defaultDepth
 	}
 	if o.Retries < 0 {
 		o.Retries = defaultRetries
+	}
+	if o.RetryBackoff <= 0 {
+		o.RetryBackoff = defaultRetryBackoff
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = defaultTimeout
@@ -202,14 +201,10 @@ func (o Options) validate() error {
 	return nil
 }
 
-// run выполняет обход страниц в ширину (BFS) от стартового URL.
-//
-// Глубина страницы — расстояние от стартового URL: стартовая имеет depth = 0,
-// её прямые ссылки — depth = 1 и так далее. Параметр Depth задаёт максимальное
-// число уровней обхода, поэтому при Depth = 1 обходится только стартовая
-// страница. Переходы выполняются только внутри исходного домена; каждая
-// страница попадает в отчёт не более одного раза. При отмене контекста обход
-// прерывается, а уже собранные страницы сохраняются в отчёте.
+// run обходит сайт в ширину от стартового URL.
+// Стартовая страница — depth 0, её ссылки — depth 1 и так далее.
+// Ходим только по своему домену и не глубже Depth, каждую страницу берём один раз.
+// Если контекст отменили — останавливаемся и отдаём то, что успели собрать.
 func (c *crawler) run(ctx context.Context) error {
 	base, err := neturl.Parse(c.opts.URL)
 	if err != nil {
@@ -234,7 +229,7 @@ func (c *crawler) run(ctx context.Context) error {
 
 		status, body, fetchErr := c.fetch(ctx, cur.url)
 		if fetchErr != nil && ctx.Err() != nil {
-			// Обход отменён во время запроса — не добавляем незавершённую страницу.
+			// Контекст отменили во время запроса — страницу не добавляем.
 			break
 		}
 
@@ -261,8 +256,7 @@ func (c *crawler) run(ctx context.Context) error {
 	return nil
 }
 
-// buildPage формирует запись отчёта по одной странице: статус, SEO-метрики и
-// список битых ссылок.
+// buildPage делает запись про одну страницу: статус, SEO и битые ссылки.
 func (c *crawler) buildPage(ctx context.Context, pageURL string, depth, status int, body []byte, fetchErr error) PageResult {
 	page := PageResult{
 		URL:          pageURL,
@@ -288,9 +282,16 @@ func (c *crawler) buildPage(ctx context.Context, pageURL string, depth, status i
 	return page
 }
 
-// fetch выполняет GET-запрос с повторными попытками и учётом лимита скорости.
-// Повторы — для сетевых ошибок и ответов 5xx. Все запросы идут через c.client.
+// fetch качает страницу (HTML) с повторами и с учётом скорости.
 func (c *crawler) fetch(ctx context.Context, pageURL string) (int, []byte, error) {
+	return c.fetchWithRetries(ctx, pageURL, "text/html,application/xhtml+xml")
+}
+
+// fetchWithRetries пробует запрос несколько раз.
+// Повторяем только на временных ошибках: сбой сети, 429 и 5xx.
+// На 404 или успехе сразу выходим. Между попытками ждём RetryBackoff.
+// Попыток не больше Retries + 1. Отмена контекста всё прекращает.
+func (c *crawler) fetchWithRetries(ctx context.Context, pageURL, accept string) (int, []byte, error) {
 	var (
 		lastErr    error
 		lastStatus int
@@ -298,17 +299,15 @@ func (c *crawler) fetch(ctx context.Context, pageURL string) (int, []byte, error
 
 	for attempt := 0; attempt <= c.opts.Retries; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return 0, nil, ctx.Err()
-			case <-time.After(c.opts.Timeout):
+			if err := sleepContext(ctx, c.opts.RetryBackoff); err != nil {
+				return 0, nil, err
 			}
 		}
 		if err := c.limiter.acquire(ctx); err != nil {
 			return 0, nil, err
 		}
 
-		status, body, err := c.attempt(ctx, pageURL)
+		status, body, err := c.attempt(ctx, pageURL, accept)
 		if err == nil {
 			return status, body, nil
 		}
@@ -318,8 +317,9 @@ func (c *crawler) fetch(ctx context.Context, pageURL string) (int, []byte, error
 	return lastStatus, nil, lastErr
 }
 
-// attempt выполняет один GET-запрос и читает тело ответа.
-func (c *crawler) attempt(ctx context.Context, pageURL string) (int, []byte, error) {
+// attempt делает один запрос и читает тело.
+// На 429 и 5xx вернём ошибку, чтобы можно было повторить. Остальное — как есть.
+func (c *crawler) attempt(ctx context.Context, pageURL, accept string) (int, []byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
 
@@ -328,7 +328,7 @@ func (c *crawler) attempt(ctx context.Context, pageURL string) (int, []byte, err
 		return 0, nil, fmt.Errorf("build request %q: %w", pageURL, err)
 	}
 	req.Header.Set("User-Agent", c.opts.UserAgent)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	req.Header.Set("Accept", accept)
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -337,7 +337,7 @@ func (c *crawler) attempt(ctx context.Context, pageURL string) (int, []byte, err
 
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= 500 {
+	if isRetryableStatus(resp.StatusCode) {
 		return resp.StatusCode, nil, fmt.Errorf("server responded with status %d", resp.StatusCode)
 	}
 
@@ -348,9 +348,13 @@ func (c *crawler) attempt(ctx context.Context, pageURL string) (int, []byte, err
 	return resp.StatusCode, body, nil
 }
 
-// findBrokenLinks собирает все ссылки страницы и проверяет их доступность.
-// В результат попадают только реально «ломающиеся» ссылки: HTTP 4xx/5xx
-// или сетевой сбой при запросе.
+// isRetryableStatus говорит, стоит ли повторять: 429 и 5xx — да, остальное — нет.
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+}
+
+// findBrokenLinks проверяет все ссылки страницы и возвращает только битые.
+// Битая — это 4xx/5xx или сбой сети.
 func (c *crawler) findBrokenLinks(ctx context.Context, pageURL string, body []byte) []BrokenLink {
 	links := extractLinks(pageURL, body)
 	broken := make([]BrokenLink, 0, len(links))
@@ -365,55 +369,39 @@ func (c *crawler) findBrokenLinks(ctx context.Context, pageURL string, body []by
 	return broken
 }
 
-// checkLink запрашивает ссылку и сообщает, битая ли она.
-// Второе значение true означает, что ресурс недоступен (4xx/5xx или ошибка сети).
-// Способ проверки (HEAD/GET) не влияет на итог: важно лишь, получен ли успешный ответ.
+// checkLink проверяет одну ссылку и говорит, битая ли она. Повторы те же, что и
+// при обходе, поэтому в отчёт идёт результат последней попытки.
+// true — ссылка недоступна (4xx/5xx или ошибка сети).
 func (c *crawler) checkLink(ctx context.Context, linkURL string) (BrokenLink, bool) {
-	if err := c.limiter.acquire(ctx); err != nil {
-		// Проверка прервана отменой контекста — ссылку не считаем битой.
+	status, _, err := c.fetchWithRetries(ctx, linkURL, "*/*")
+	if ctx.Err() != nil {
+		// Контекст отменили — ссылку битой не считаем.
 		return BrokenLink{}, false
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, linkURL, nil)
-	if err != nil {
+	switch {
+	case err != nil:
 		return BrokenLink{URL: linkURL, Error: err.Error()}, true
-	}
-	req.Header.Set("User-Agent", c.opts.UserAgent)
-	req.Header.Set("Accept", "*/*")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return BrokenLink{URL: linkURL, Error: err.Error()}, true
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodySize))
-
-	if resp.StatusCode >= 400 {
-		return BrokenLink{URL: linkURL, StatusCode: resp.StatusCode}, true
+	case status >= 400:
+		return BrokenLink{URL: linkURL, StatusCode: status}, true
 	}
 	return BrokenLink{}, false
 }
 
-// extractLinks возвращает абсолютные уникальные http(s)-ссылки (href и src),
-// найденные в HTML. Используется для проверки ссылок на доступность.
-// Относительные адреса разрешаются относительно pageURL. Ссылки с пустыми
-// значениями и неподдерживаемыми схемами (mailto:, javascript:, tel:, data:)
-// игнорируются, а «якоря» на ту же страницу не считаются отдельным ресурсом.
+// extractLinks достаёт из HTML все абсолютные http(s)-ссылки (href и src).
+// Нужны для проверки ссылок. Пустые и mailto:/javascript:/tel:/data: пропускаем,
+// якоря на ту же страницу за отдельную ссылку не считаем.
 func extractLinks(pageURL string, body []byte) []string {
 	return collectLinks(pageURL, body, false)
 }
 
-// extractPageLinks возвращает только навигационные ссылки <a href>, которые
-// имеет смысл обходить как отдельные страницы (без src у картинок, скриптов и
-// стилей). Они определяют переходы при обходе по глубине.
+// extractPageLinks достаёт только ссылки <a href> — по ним и ходим по глубине.
+// src картинок, скриптов и стилей не трогаем.
 func extractPageLinks(pageURL string, body []byte) []string {
 	return collectLinks(pageURL, body, true)
 }
 
 // collectLinks обходит DOM и собирает уникальные абсолютные http(s)-ссылки.
-// При anchorsOnly берутся лишь href у элементов <a>.
+// Если anchorsOnly — берём только href у <a>.
 func collectLinks(pageURL string, body []byte, anchorsOnly bool) []string {
 	base, err := neturl.Parse(pageURL)
 	if err != nil {
@@ -455,7 +443,7 @@ func collectLinks(pageURL string, body []byte, anchorsOnly bool) []string {
 	return links
 }
 
-// attrValue возвращает значение атрибута узла или пустую строку.
+// attrValue возвращает значение атрибута или пустую строку.
 func attrValue(n *html.Node, key string) string {
 	for _, a := range n.Attr {
 		if a.Key == key {
@@ -465,9 +453,8 @@ func attrValue(n *html.Node, key string) string {
 	return ""
 }
 
-// resolveLink превращает сырое значение атрибута в абсолютную http(s)-ссылку.
-// Возвращает false для пустых значений, неподдерживаемых схем и ссылок,
-// ведущих на тот же документ (только якорь или query).
+// resolveLink делает из значения атрибута абсолютную http(s)-ссылку.
+// false — если пусто, схема не та или это якорь на тот же документ.
 func resolveLink(base *neturl.URL, raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -491,10 +478,8 @@ func resolveLink(base *neturl.URL, raw string) (string, bool) {
 	return abs.String(), true
 }
 
-// sameHost сообщает, относится ли ссылка к тому же домену (имени хоста), что и
-// стартовый URL. Сравнение идёт без учёта регистра и порта, поэтому переходы на
-// внешние домены не выполняются, хотя такие ссылки по-прежнему проверяются на
-// доступность при анализе страницы.
+// sameHost проверяет, тот ли это домен, что и стартовый. Сравниваем имя хоста
+// без регистра и порта. По внешним доменам не ходим, но ссылки всё равно проверяем.
 func sameHost(baseHost, raw string) bool {
 	u, err := neturl.Parse(raw)
 	if err != nil {

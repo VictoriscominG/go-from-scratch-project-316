@@ -8,9 +8,8 @@ import (
 	"time"
 )
 
-// fakeClock — виртуальные часы: Now возвращает текущее «виртуальное» время,
-// а Sleep мгновенно продвигает его вперёд на заданную величину. Благодаря этому
-// интервалы между «запросами» проверяются детерминированно, без реальных пауз.
+// fakeClock — виртуальные часы: Now отдаёт текущее «время», а Sleep мгновенно
+// мотает его вперёд. Так проверяем интервалы без реальных пауз.
 type fakeClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -32,8 +31,8 @@ func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
 	return nil
 }
 
-// recordSpacing прогоняет n «виртуальных» запросов через ограничитель и
-// возвращает интервалы между соседними запросами.
+// recordSpacing прогоняет n «запросов» через ограничитель и возвращает
+// интервалы между соседними.
 func recordSpacing(t *testing.T, l *limiter, clock *fakeClock, n int) []time.Duration {
 	t.Helper()
 	ctx := context.Background()
@@ -51,7 +50,7 @@ func recordSpacing(t *testing.T, l *limiter, clock *fakeClock, n int) []time.Dur
 	return gaps
 }
 
-// Фиксированная задержка: соседние запросы разделены интервалом не меньше delay.
+// Фиксированная задержка: соседние запросы не ближе delay.
 func TestLimiterDelaySpacing(t *testing.T) {
 	clock := &fakeClock{}
 	l := newLimiterWithClock(50*time.Millisecond, 0, clock.Now, clock.Sleep)
@@ -63,7 +62,7 @@ func TestLimiterDelaySpacing(t *testing.T) {
 	}
 }
 
-// Целевой RPS: 5 запросов в секунду соответствует интервалу 200ms.
+// RPS 5 — это интервал 200ms.
 func TestLimiterRPSSpacing(t *testing.T) {
 	clock := &fakeClock{}
 	l := newLimiterWithClock(0, 5, clock.Now, clock.Sleep)
@@ -75,7 +74,7 @@ func TestLimiterRPSSpacing(t *testing.T) {
 	}
 }
 
-// При заданных обоих параметрах приоритет у RPS: delay игнорируется.
+// Если заданы оба параметра, RPS важнее: delay не учитываем.
 func TestLimiterRPSTakesPriorityOverDelay(t *testing.T) {
 	clock := &fakeClock{}
 	l := newLimiterWithClock(1*time.Second, 10, clock.Now, clock.Sleep) // RPS → 100ms
@@ -90,7 +89,7 @@ func TestLimiterRPSTakesPriorityOverDelay(t *testing.T) {
 	}
 }
 
-// Без ограничения интервалы нулевые: процесс не замедляется искусственно.
+// Без ограничения интервалы нулевые — не тормозим.
 func TestLimiterNoLimit(t *testing.T) {
 	clock := &fakeClock{}
 	l := newLimiterWithClock(0, 0, clock.Now, clock.Sleep)
@@ -102,7 +101,7 @@ func TestLimiterNoLimit(t *testing.T) {
 	}
 }
 
-// Отмена контекста немедленно прерывает ожидание в ограничителе.
+// Отмена контекста сразу прекращает ожидание в ограничителе.
 func TestLimiterAcquireRespectsCancellation(t *testing.T) {
 	l := newLimiter(time.Hour, 0) // реальные часы, интервал 1 час
 	ctx, cancel := context.WithCancel(context.Background())
