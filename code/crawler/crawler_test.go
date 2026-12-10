@@ -418,11 +418,23 @@ func TestAnalyzeSEODecodesHTMLEntities(t *testing.T) {
 }
 
 // htmlResponse делает http.Response с HTML-телом и заданным статусом.
+// Content-Length выставляем по телу, как это сделал бы настоящий сервер.
 func htmlResponse(status int, body string) *http.Response {
 	return &http.Response{
-		StatusCode: status,
-		Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
-		Body:       io.NopCloser(strings.NewReader(body)),
+		StatusCode:    status,
+		Header:        http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+}
+
+// assetResponse — ответ ассета с явным Content-Length. -1 значит, что заголовка нет.
+func assetResponse(status int, body string, contentLength int64) *http.Response {
+	return &http.Response{
+		StatusCode:    status,
+		Header:        http.Header{"Content-Type": []string{"application/octet-stream"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: contentLength,
 	}
 }
 
@@ -945,5 +957,230 @@ func TestAnalyzeBrokenLinkUsesLastAttempt(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 3 {
 		t.Errorf("flaky requests = %d, want 3 (retries + 1)", got)
+	}
+}
+
+// Ассеты страницы попадают в отчёт с видом, кодом и размером.
+func TestAnalyzeReportsAssets(t *testing.T) {
+	const pageHTML = `<html><head>
+		<link rel="stylesheet" href="/style.css">
+	</head><body>
+		<img src="/logo.png">
+		<script src="/app.js"></script>
+	</body></html>`
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/":
+			return htmlResponse(http.StatusOK, pageHTML), nil
+		case "/style.css":
+			return assetResponse(http.StatusOK, "", 300), nil
+		case "/logo.png":
+			return assetResponse(http.StatusOK, "", 12345), nil
+		case "/app.js":
+			return assetResponse(http.StatusOK, "", 2048), nil
+		}
+		return htmlResponse(http.StatusNotFound, ""), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      1,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	got := make(map[string]crawler.Asset, len(page.Assets))
+	for _, a := range page.Assets {
+		got[a.URL] = a
+	}
+	want := map[string]struct {
+		kind string
+		size int64
+	}{
+		"http://site.test/style.css": {"style", 300},
+		"http://site.test/logo.png":  {"image", 12345},
+		"http://site.test/app.js":    {"script", 2048},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("assets = %v, want %d", got, len(want))
+	}
+	for url, w := range want {
+		a, ok := got[url]
+		if !ok {
+			t.Errorf("missing asset %q", url)
+			continue
+		}
+		if a.Type != w.kind {
+			t.Errorf("asset %q type = %q, want %q", url, a.Type, w.kind)
+		}
+		if a.SizeBytes != w.size {
+			t.Errorf("asset %q size = %d, want %d", url, a.SizeBytes, w.size)
+		}
+		if a.StatusCode != http.StatusOK || a.Error != "" {
+			t.Errorf("asset %q = (status %d, error %q), want (200, \"\")", url, a.StatusCode, a.Error)
+		}
+	}
+}
+
+// Без Content-Length размер считаем по телу ответа.
+func TestAnalyzeAssetWithoutContentLength(t *testing.T) {
+	const body = "0123456789"
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/" {
+			return htmlResponse(http.StatusOK, `<img src="/pic.png">`), nil
+		}
+		return assetResponse(http.StatusOK, body, -1), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      1,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if len(page.Assets) != 1 {
+		t.Fatalf("assets = %+v, want exactly 1", page.Assets)
+	}
+	a := page.Assets[0]
+	if a.SizeBytes != int64(len(body)) {
+		t.Errorf("size_bytes = %d, want %d", a.SizeBytes, len(body))
+	}
+	if a.Error != "" {
+		t.Errorf("error = %q, want empty", a.Error)
+	}
+}
+
+// Ответ ≥ 400: ассет в отчёте с кодом и сообщением, все поля JSON на месте.
+func TestAnalyzeAssetErrorStatus(t *testing.T) {
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/" {
+			return htmlResponse(http.StatusOK, `<img src="/gone.png">`), nil
+		}
+		return htmlResponse(http.StatusNotFound, ""), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      1,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if len(page.Assets) != 1 {
+		t.Fatalf("assets = %+v, want exactly 1", page.Assets)
+	}
+	a := page.Assets[0]
+	if a.StatusCode != http.StatusNotFound {
+		t.Errorf("status_code = %d, want %d", a.StatusCode, http.StatusNotFound)
+	}
+	if a.Error == "" {
+		t.Error("error is empty, want a message for status >= 400")
+	}
+
+	// В JSON все поля ассета должны быть на месте даже при ошибке.
+	var raw struct {
+		Pages []struct {
+			Assets []map[string]any `json:"assets"`
+		} `json:"pages"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+	if len(raw.Pages) == 0 || len(raw.Pages[0].Assets) == 0 {
+		t.Fatal("no assets in raw JSON")
+	}
+	for _, key := range []string{"url", "type", "status_code", "size_bytes", "error"} {
+		if _, ok := raw.Pages[0].Assets[0][key]; !ok {
+			t.Errorf("asset JSON missing key %q", key)
+		}
+	}
+}
+
+// Один и тот же ассет на двух страницах качается один раз, данные совпадают.
+func TestAnalyzeAssetFetchedOnce(t *testing.T) {
+	var calls int32
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/":
+			return htmlResponse(http.StatusOK, `<a href="/a">a</a><img src="/shared.png">`), nil
+		case "/a":
+			return htmlResponse(http.StatusOK, `<img src="/shared.png">`), nil
+		case "/shared.png":
+			atomic.AddInt32(&calls, 1)
+			return assetResponse(http.StatusOK, "", 100), nil
+		}
+		return htmlResponse(http.StatusNotFound, ""), nil
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      3,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("shared asset fetched %d times, want 1", got)
+	}
+
+	var seen []crawler.Asset
+	for _, p := range decodeReport(t, data).Pages {
+		for _, a := range p.Assets {
+			if a.URL == "http://site.test/shared.png" {
+				seen = append(seen, a)
+			}
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("shared asset appears %d times, want 2", len(seen))
+	}
+	if seen[0] != seen[1] {
+		t.Errorf("asset data differs: %+v vs %+v", seen[0], seen[1])
+	}
+}
+
+// Сбой сети при загрузке ассета: размер 0, код 0, ошибка заполнена.
+func TestAnalyzeAssetNetworkError(t *testing.T) {
+	client := fakeClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/" {
+			return htmlResponse(http.StatusOK, `<script src="http://cdn.test/app.js"></script>`), nil
+		}
+		return nil, errors.New("dial tcp: lookup cdn.test: no such host")
+	})
+
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "http://site.test/",
+		Depth:      1,
+		HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	page := requireSinglePage(t, decodeReport(t, data))
+	if len(page.Assets) != 1 {
+		t.Fatalf("assets = %+v, want exactly 1", page.Assets)
+	}
+	a := page.Assets[0]
+	if a.Type != "script" {
+		t.Errorf("type = %q, want script", a.Type)
+	}
+	if a.StatusCode != 0 || a.SizeBytes != 0 {
+		t.Errorf("asset = (status %d, size %d), want (0, 0)", a.StatusCode, a.SizeBytes)
+	}
+	if !strings.Contains(a.Error, "no such host") {
+		t.Errorf("error = %q, want it to contain the network error", a.Error)
 	}
 }

@@ -49,6 +49,7 @@ type PageResult struct {
 	SEO          SEO          `json:"seo"`
 	Error        string       `json:"error,omitempty"`
 	BrokenLinks  []BrokenLink `json:"broken_links"`
+	Assets       []Asset      `json:"assets"`
 	DiscoveredAt string       `json:"discovered_at"`
 }
 
@@ -58,6 +59,24 @@ type BrokenLink struct {
 	URL        string `json:"url"`
 	StatusCode int    `json:"status_code,omitempty"`
 	Error      string `json:"error,omitempty"`
+}
+
+// Виды ассетов в отчёте.
+const (
+	assetImage  = "image"
+	assetScript = "script"
+	assetStyle  = "style"
+	assetOther  = "other"
+)
+
+// Asset — файл со страницы (картинка, скрипт или стиль). Все поля всегда в
+// отчёте: если что-то не вышло, размер 0, а причина в Error.
+type Asset struct {
+	URL        string `json:"url"`
+	Type       string `json:"type"`
+	StatusCode int    `json:"status_code"`
+	SizeBytes  int64  `json:"size_bytes"`
+	Error      string `json:"error"`
 }
 
 // Report — весь отчёт по обходу.
@@ -130,12 +149,14 @@ func (l *limiter) acquire(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// crawler держит всё для обхода: настройки, клиент, ограничитель и отчёт.
+// crawler держит всё для обхода: настройки, клиент, ограничитель, отчёт и кэш
+// уже скачанных ресурсов.
 type crawler struct {
-	opts    Options
-	client  *http.Client
-	limiter *limiter
-	report  Report
+	opts      Options
+	client    *http.Client
+	limiter   *limiter
+	report    Report
+	resources map[string]resourceResult
 }
 
 // Analyze — главная функция: проверяет настройки, обходит сайт и отдаёт JSON-отчёт.
@@ -146,9 +167,10 @@ func Analyze(ctx context.Context, opts Options) ([]byte, error) {
 	}
 
 	c := &crawler{
-		opts:    opts,
-		client:  opts.HTTPClient,
-		limiter: newLimiter(opts.Delay, opts.RPS),
+		opts:      opts,
+		client:    opts.HTTPClient,
+		limiter:   newLimiter(opts.Delay, opts.RPS),
+		resources: map[string]resourceResult{},
 		report: Report{
 			RootURL:     opts.URL,
 			Depth:       opts.Depth,
@@ -256,12 +278,13 @@ func (c *crawler) run(ctx context.Context) error {
 	return nil
 }
 
-// buildPage делает запись про одну страницу: статус, SEO и битые ссылки.
+// buildPage делает запись про одну страницу: статус, SEO, битые ссылки и ассеты.
 func (c *crawler) buildPage(ctx context.Context, pageURL string, depth, status int, body []byte, fetchErr error) PageResult {
 	page := PageResult{
 		URL:          pageURL,
 		Depth:        depth,
 		BrokenLinks:  []BrokenLink{},
+		Assets:       []Asset{},
 		DiscoveredAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	switch {
@@ -273,6 +296,7 @@ func (c *crawler) buildPage(ctx context.Context, pageURL string, depth, status i
 		page.Status = "ok"
 		page.SEO = extractSEO(body)
 		page.BrokenLinks = c.findBrokenLinks(ctx, pageURL, body)
+		page.Assets = c.findAssets(ctx, pageURL, body)
 	default:
 		page.HTTPStatus = status
 		page.Status = "error"
@@ -369,22 +393,199 @@ func (c *crawler) findBrokenLinks(ctx context.Context, pageURL string, body []by
 	return broken
 }
 
-// checkLink проверяет одну ссылку и говорит, битая ли она. Повторы те же, что и
-// при обходе, поэтому в отчёт идёт результат последней попытки.
+// checkLink проверяет одну ссылку и говорит, битая ли она. Ресурс берём из
+// общего кэша, поэтому повторно к серверу не ходим.
 // true — ссылка недоступна (4xx/5xx или ошибка сети).
 func (c *crawler) checkLink(ctx context.Context, linkURL string) (BrokenLink, bool) {
-	status, _, err := c.fetchWithRetries(ctx, linkURL, "*/*")
+	r := c.getResource(ctx, linkURL)
 	if ctx.Err() != nil {
 		// Контекст отменили — ссылку битой не считаем.
 		return BrokenLink{}, false
 	}
 	switch {
-	case err != nil:
-		return BrokenLink{URL: linkURL, Error: err.Error()}, true
-	case status >= 400:
-		return BrokenLink{URL: linkURL, StatusCode: status}, true
+	case r.errMsg != "":
+		return BrokenLink{URL: linkURL, Error: r.errMsg}, true
+	case r.status >= 400:
+		return BrokenLink{URL: linkURL, StatusCode: r.status}, true
 	}
 	return BrokenLink{}, false
+}
+
+// resourceResult — итог загрузки одного ресурса: код, размер и причина ошибки.
+type resourceResult struct {
+	status int
+	size   int64
+	errMsg string
+}
+
+// getResource отдаёт ресурс из кэша или качает его. Один URL берём один раз.
+func (c *crawler) getResource(ctx context.Context, rawURL string) resourceResult {
+	if r, ok := c.resources[rawURL]; ok {
+		return r
+	}
+	status, size, errMsg := c.fetchAsset(ctx, rawURL)
+	r := resourceResult{status: status, size: size, errMsg: errMsg}
+	if ctx.Err() == nil {
+		c.resources[rawURL] = r
+	}
+	return r
+}
+
+// fetchAsset качает ресурс с повторами и отдаёт код, размер и текст ошибки.
+// Размер берём из Content-Length, а если его нет — считаем по телу ответа.
+func (c *crawler) fetchAsset(ctx context.Context, rawURL string) (int, int64, string) {
+	var (
+		lastStatus int
+		lastSize   int64
+		lastErr    error
+	)
+	for attempt := 0; attempt <= c.opts.Retries; attempt++ {
+		if attempt > 0 {
+			if err := sleepContext(ctx, c.opts.RetryBackoff); err != nil {
+				return 0, 0, err.Error()
+			}
+		}
+		if err := c.limiter.acquire(ctx); err != nil {
+			return 0, 0, err.Error()
+		}
+		status, size, err := c.assetAttempt(ctx, rawURL)
+		if err == nil {
+			return status, size, ""
+		}
+		lastStatus, lastSize, lastErr = status, size, err
+	}
+	if lastErr == nil {
+		return lastStatus, lastSize, ""
+	}
+	return lastStatus, lastSize, lastErr.Error()
+}
+
+// assetAttempt делает один запрос за ресурсом и считает его размер.
+func (c *crawler) assetAttempt(ctx context.Context, rawURL string) (int, int64, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("build request %q: %w", rawURL, err)
+	}
+	req.Header.Set("User-Agent", c.opts.UserAgent)
+	req.Header.Set("Accept", "*/*")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, 0, fmt.Errorf("request %q: %w", rawURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if isRetryableStatus(resp.StatusCode) {
+		return resp.StatusCode, 0, fmt.Errorf("server responded with status %d", resp.StatusCode)
+	}
+
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodySize))
+	if err != nil {
+		return resp.StatusCode, 0, fmt.Errorf("read body %q: %w", rawURL, err)
+	}
+	if resp.ContentLength >= 0 {
+		return resp.StatusCode, resp.ContentLength, nil
+	}
+	return resp.StatusCode, n, nil
+}
+
+// findAssets собирает ассеты страницы и добавляет данные об их загрузке.
+func (c *crawler) findAssets(ctx context.Context, pageURL string, body []byte) []Asset {
+	refs := extractAssets(pageURL, body)
+	assets := make([]Asset, 0, len(refs))
+	for _, ref := range refs {
+		if ctx.Err() != nil {
+			break
+		}
+		assets = append(assets, c.loadAsset(ctx, ref.url, ref.kind))
+	}
+	return assets
+}
+
+// loadAsset берёт данные ассета из кэша (или качает) и заполняет запись отчёта.
+func (c *crawler) loadAsset(ctx context.Context, assetURL, kind string) Asset {
+	r := c.getResource(ctx, assetURL)
+	asset := Asset{
+		URL:        assetURL,
+		Type:       kind,
+		StatusCode: r.status,
+		SizeBytes:  r.size,
+		Error:      r.errMsg,
+	}
+	if asset.Error == "" && asset.StatusCode >= 400 {
+		asset.Error = fmt.Sprintf("http status %d", asset.StatusCode)
+	}
+	return asset
+}
+
+// assetRef — ссылка на ассет и его вид.
+type assetRef struct {
+	url  string
+	kind string
+}
+
+// extractAssets достаёт из HTML картинки, скрипты и стили. Прочие ресурсы с src
+// помечаем как other.
+func extractAssets(pageURL string, body []byte) []assetRef {
+	base, err := neturl.Parse(pageURL)
+	if err != nil {
+		return nil
+	}
+	doc, err := html.Parse(bytes.NewReader(body))
+	if err != nil {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	refs := make([]assetRef, 0)
+
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			if kind, raw, ok := assetRefFromNode(n); ok {
+				if abs, ok := resolveLink(base, raw); ok {
+					if _, dup := seen[abs]; !dup {
+						seen[abs] = struct{}{}
+						refs = append(refs, assetRef{url: abs, kind: kind})
+					}
+				}
+			}
+		}
+		for child := n.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(doc)
+
+	return refs
+}
+
+// assetRefFromNode говорит вид ассета по тегу и отдаёт сырую ссылку.
+func assetRefFromNode(n *html.Node) (string, string, bool) {
+	switch n.Data {
+	case "img":
+		if v := attrValue(n, "src"); v != "" {
+			return assetImage, v, true
+		}
+	case "script":
+		if v := attrValue(n, "src"); v != "" {
+			return assetScript, v, true
+		}
+	case "link":
+		if strings.Contains(strings.ToLower(attrValue(n, "rel")), "stylesheet") {
+			if v := attrValue(n, "href"); v != "" {
+				return assetStyle, v, true
+			}
+		}
+	default:
+		if v := attrValue(n, "src"); v != "" {
+			return assetOther, v, true
+		}
+	}
+	return "", "", false
 }
 
 // extractLinks достаёт из HTML все абсолютные http(s)-ссылки (href и src).
