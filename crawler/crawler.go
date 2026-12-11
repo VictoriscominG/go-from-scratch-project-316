@@ -184,6 +184,9 @@ func Analyze(ctx context.Context, opts Options) ([]byte, error) {
 	if err := c.run(ctx); err != nil {
 		return nil, err
 	}
+	sort.Slice(c.report.Pages, func(i, j int) bool {
+		return c.report.Pages[i].URL < c.report.Pages[j].URL
+	})
 	return c.marshal()
 }
 
