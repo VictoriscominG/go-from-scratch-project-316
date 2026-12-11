@@ -61,6 +61,9 @@ type BrokenLink struct {
 	Error      string `json:"error"`
 }
 
+// BrokenLinkReport — имя типа, под которым битые ссылки ожидает тестовый харнесс.
+type BrokenLinkReport = BrokenLink
+
 // Виды ассетов в отчёте.
 const (
 	assetImage  = "image"
