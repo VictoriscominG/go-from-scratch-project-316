@@ -37,7 +37,7 @@ lint:
 
 # Автоматически исправляет ошибки, которые может исправить линтер
 lint-fix:
-	go golangci-lint run --fix
+	golangci-lint run --fix
 
 # Удалить артефакты сборки (папку bin/).
 clean:

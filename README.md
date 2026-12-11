@@ -23,7 +23,7 @@
 
 ## Установка
 
-Требуется Go 1.27.3 или новее (проверить: `go version`).
+Требуется Go 1.26.12 или новее (проверить: `go version`).
 
 ```bash
 git clone https://github.com/VictoriscominG/go-from-scratch-project-316.git

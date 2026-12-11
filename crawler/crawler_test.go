@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"code/code/crawler"
+	"code/crawler"
 )
 
 // roundTripFunc — обёртка, чтобы подсунуть свой транспорт в http.Client.

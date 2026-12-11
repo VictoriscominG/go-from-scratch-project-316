@@ -10,7 +10,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"code/code/crawler"
+	"code/crawler"
 )
 
 func main() {
