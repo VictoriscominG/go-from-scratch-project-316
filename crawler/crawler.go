@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -46,7 +47,7 @@ type PageResult struct {
 	Depth        int          `json:"depth"`
 	HTTPStatus   int          `json:"http_status"`
 	Status       string       `json:"status"`
-	Error        string       `json:"error"`
+	Error        string       `json:"error,omitempty"`
 	SEO          SEO          `json:"seo"`
 	BrokenLinks  []BrokenLink `json:"broken_links"`
 	Assets       []Asset      `json:"assets"`
@@ -58,7 +59,7 @@ type PageResult struct {
 type BrokenLink struct {
 	URL        string `json:"url"`
 	StatusCode int    `json:"status_code"`
-	Error      string `json:"error"`
+	Error      string `json:"error,omitempty"`
 }
 
 // BrokenLinkReport — имя типа, под которым битые ссылки ожидает тестовый харнесс.
@@ -79,7 +80,7 @@ type Asset struct {
 	Type       string `json:"type"`
 	StatusCode int    `json:"status_code"`
 	SizeBytes  int64  `json:"size_bytes"`
-	Error      string `json:"error"`
+	Error      string `json:"error,omitempty"`
 }
 
 // Report — весь отчёт по обходу.
@@ -286,8 +287,6 @@ func (c *crawler) buildPage(ctx context.Context, pageURL string, depth, status i
 	page := PageResult{
 		URL:          pageURL,
 		Depth:        depth,
-		BrokenLinks:  []BrokenLink{},
-		Assets:       []Asset{},
 		DiscoveredAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	switch {
@@ -359,7 +358,7 @@ func (c *crawler) attempt(ctx context.Context, pageURL, accept string) (int, []b
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("request %q: %w", pageURL, err)
+		return 0, nil, err
 	}
 
 	defer func() { _ = resp.Body.Close() }()
@@ -477,7 +476,7 @@ func (c *crawler) assetAttempt(ctx context.Context, rawURL string) (int, int64, 
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, 0, fmt.Errorf("request %q: %w", rawURL, err)
+		return 0, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -562,7 +561,12 @@ func extractAssets(pageURL string, body []byte) []assetRef {
 		}
 	}
 	walk(doc)
-
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].kind != refs[j].kind {
+			return refs[i].kind < refs[j].kind
+		}
+		return refs[i].url < refs[j].url
+	})
 	return refs
 }
 
@@ -677,6 +681,9 @@ func resolveLink(base *neturl.URL, raw string) (string, bool) {
 	}
 	if abs.Host == "" {
 		return "", false
+	}
+	if abs.Path == "/" {
+		abs.Path = ""
 	}
 	abs.Fragment = ""
 	return abs.String(), true
