@@ -40,25 +40,25 @@ type Options struct {
 	HTTPClient   *http.Client
 }
 
-// PageResult — итог по одной странице.
+// PageResult — итог по одной странице. Все поля всегда есть в JSON.
 type PageResult struct {
 	URL          string       `json:"url"`
 	Depth        int          `json:"depth"`
 	HTTPStatus   int          `json:"http_status"`
 	Status       string       `json:"status"`
+	Error        string       `json:"error"`
 	SEO          SEO          `json:"seo"`
-	Error        string       `json:"error,omitempty"`
 	BrokenLinks  []BrokenLink `json:"broken_links"`
 	Assets       []Asset      `json:"assets"`
 	DiscoveredAt string       `json:"discovered_at"`
 }
 
-// BrokenLink — ссылка, которая не открылась. Код ответа пишем в StatusCode,
-// ошибку сети — в Error.
+// BrokenLink — ссылка, которая не открылась. Все поля всегда есть в JSON.
+// Код ответа пишем в StatusCode, а в Error — текст статуса или ошибку сети.
 type BrokenLink struct {
 	URL        string `json:"url"`
-	StatusCode int    `json:"status_code,omitempty"`
-	Error      string `json:"error,omitempty"`
+	StatusCode int    `json:"status_code"`
+	Error      string `json:"error"`
 }
 
 // Виды ассетов в отчёте.
@@ -404,9 +404,9 @@ func (c *crawler) checkLink(ctx context.Context, linkURL string) (BrokenLink, bo
 	}
 	switch {
 	case r.errMsg != "":
-		return BrokenLink{URL: linkURL, Error: r.errMsg}, true
+		return BrokenLink{URL: linkURL, StatusCode: r.status, Error: r.errMsg}, true
 	case r.status >= 400:
-		return BrokenLink{URL: linkURL, StatusCode: r.status}, true
+		return BrokenLink{URL: linkURL, StatusCode: r.status, Error: http.StatusText(r.status)}, true
 	}
 	return BrokenLink{}, false
 }

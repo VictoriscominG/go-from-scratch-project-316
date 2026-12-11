@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,8 +288,8 @@ func TestAnalyzeDetectsBrokenLinks(t *testing.T) {
 	if got.StatusCode != http.StatusNotFound {
 		t.Errorf("status_code = %d, want %d", got.StatusCode, http.StatusNotFound)
 	}
-	if got.Error != "" {
-		t.Errorf("error = %q, want empty for http failure", got.Error)
+	if want := http.StatusText(http.StatusNotFound); got.Error != want {
+		t.Errorf("error = %q, want %q", got.Error, want)
 	}
 }
 
@@ -1182,5 +1184,149 @@ func TestAnalyzeAssetNetworkError(t *testing.T) {
 	}
 	if !strings.Contains(a.Error, "no such host") {
 		t.Errorf("error = %q, want it to contain the network error", a.Error)
+	}
+}
+
+// timestampRe находит значения временных полей, чтобы заменить их в тестах.
+var timestampRe = regexp.MustCompile(`"(generated_at|discovered_at)":\s*"[^"]*"`)
+
+// normalizeTimestamps подставляет фиксированное время вместо динамического.
+func normalizeTimestamps(data []byte) []byte {
+	return timestampRe.ReplaceAll(data, []byte(`"${1}": "2024-06-01T12:34:56Z"`))
+}
+
+// referenceJSON — эталон отчёта из задания (IndentJSON = true).
+const referenceJSON = "{\n" +
+	"  \"root_url\": \"https://example.com\",\n" +
+	"  \"depth\": 1,\n" +
+	"  \"generated_at\": \"2024-06-01T12:34:56Z\",\n" +
+	"  \"pages\": [\n" +
+	"    {\n" +
+	"      \"url\": \"https://example.com\",\n" +
+	"      \"depth\": 0,\n" +
+	"      \"http_status\": 200,\n" +
+	"      \"status\": \"ok\",\n" +
+	"      \"error\": \"\",\n" +
+	"      \"seo\": {\n" +
+	"        \"has_title\": true,\n" +
+	"        \"title\": \"Example title\",\n" +
+	"        \"has_description\": true,\n" +
+	"        \"description\": \"Example description\",\n" +
+	"        \"has_h1\": true\n" +
+	"      },\n" +
+	"      \"broken_links\": [\n" +
+	"        {\n" +
+	"          \"url\": \"https://example.com/missing\",\n" +
+	"          \"status_code\": 404,\n" +
+	"          \"error\": \"Not Found\"\n" +
+	"        }\n" +
+	"      ],\n" +
+	"      \"assets\": [\n" +
+	"        {\n" +
+	"          \"url\": \"https://example.com/static/logo.png\",\n" +
+	"          \"type\": \"image\",\n" +
+	"          \"status_code\": 200,\n" +
+	"          \"size_bytes\": 12345,\n" +
+	"          \"error\": \"\"\n" +
+	"        }\n" +
+	"      ],\n" +
+	"      \"discovered_at\": \"2024-06-01T12:34:56Z\"\n" +
+	"    }\n" +
+	"  ]\n" +
+	"}"
+
+// referenceClient отдаёт страницы для эталонного сценария.
+func referenceClient() *http.Client {
+	const pageHTML = `<html><head>
+		<title>Example title</title>
+		<meta name="description" content="Example description">
+	</head><body>
+		<h1>Hello</h1>
+		<a href="/missing">missing</a>
+		<img src="/static/logo.png">
+	</body></html>`
+	return fakeClient(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "", "/":
+			return htmlResponse(http.StatusOK, pageHTML), nil
+		case "/static/logo.png":
+			return assetResponse(http.StatusOK, "", 12345), nil
+		}
+		return htmlResponse(http.StatusNotFound, ""), nil
+	})
+}
+
+// Отчёт совпадает с эталоном из задания (время нормализовано).
+func TestAnalyzeMatchesReferenceJSON(t *testing.T) {
+	data, err := crawler.Analyze(context.Background(), crawler.Options{
+		URL:        "https://example.com",
+		Depth:      1,
+		IndentJSON: true,
+		HTTPClient: referenceClient(),
+	})
+	if err != nil {
+		t.Fatalf("Analyze() error: %v", err)
+	}
+
+	// Эталон разбираем и сериализуем заново: сравниваем содержимое и порядок
+	// ключей, а не отступы в исходном литерале.
+	var want crawler.Report
+	if err := json.Unmarshal([]byte(referenceJSON), &want); err != nil {
+		t.Fatalf("reference JSON is invalid: %v", err)
+	}
+	wantBytes, err := json.MarshalIndent(want, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal reference: %v", err)
+	}
+
+	if got := normalizeTimestamps(data); string(got) != string(wantBytes) {
+		t.Errorf("report JSON mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, wantBytes)
+	}
+}
+
+// clearTimestamps убирает динамические поля перед сравнением.
+func clearTimestamps(r *crawler.Report) {
+	r.GeneratedAt = ""
+	for i := range r.Pages {
+		r.Pages[i].DiscoveredAt = ""
+	}
+}
+
+// IndentJSON меняет только форматирование, содержимое и порядок ключей те же.
+func TestAnalyzeIndentJSONKeepsContent(t *testing.T) {
+	run := func(indent bool) []byte {
+		data, err := crawler.Analyze(context.Background(), crawler.Options{
+			URL:        "https://example.com",
+			Depth:      1,
+			IndentJSON: indent,
+			HTTPClient: referenceClient(),
+		})
+		if err != nil {
+			t.Fatalf("Analyze(indent=%v) error: %v", indent, err)
+		}
+		return data
+	}
+
+	compact := run(false)
+	indented := run(true)
+
+	if strings.Contains(string(compact), "\n") {
+		t.Error("compact JSON must not contain newlines")
+	}
+	if !strings.Contains(string(indented), "\n") {
+		t.Error("indented JSON must contain newlines")
+	}
+
+	var c, i crawler.Report
+	if err := json.Unmarshal(compact, &c); err != nil {
+		t.Fatalf("unmarshal compact: %v", err)
+	}
+	if err := json.Unmarshal(indented, &i); err != nil {
+		t.Fatalf("unmarshal indented: %v", err)
+	}
+	clearTimestamps(&c)
+	clearTimestamps(&i)
+	if !reflect.DeepEqual(c, i) {
+		t.Errorf("content differs:\ncompact:  %+v\nindented: %+v", c, i)
 	}
 }

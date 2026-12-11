@@ -5,6 +5,9 @@
 Консольный парсер сайтов на Go: обходит страницы, проверяет ссылки и статические
 файлы, собирает SEO-метрики и формирует JSON-отчёт.
 
+Учебный проект [Хекслета](https://ru.hexlet.io/programs/go-from-scratch).
+Как это должно работать: [видео с разбором](https://files.hexlet.app/a/yh0n1r).
+
 ## Быстрый старт
 
     make build
@@ -18,13 +21,49 @@
 - `make run URL=<адрес>` — запустить краулер (без URL выведет справку);
 - `make lint` — прогнать golangci-lint (если установлен).
 
-## Примеры запуска
+## Установка
+
+Требуется Go 1.27.3 или новее (проверить: `go version`).
+
+```bash
+git clone https://github.com/VictoriscominG/go-from-scratch-project-316.git
+cd go-from-scratch-project-316
+make build
+```
+
+После сборки бинарник появится в `bin/hexlet-go-crawler`. Для запуска тестов
+нужен только `make`. Для линтера дополнительно установите `golangci-lint`.
+Переменные окружения не требуются.
+
+## Использование
+
+### Базовый запуск
 
     bin/hexlet-go-crawler https://example.com
-    bin/hexlet-go-crawler --depth 2 --workers 8 https://example.test
 
-Учебный проект Хекслета: https://ru.hexlet.io/programs/go-from-scratch
-Как это должно работать: https://files.hexlet.app/a/yh0n1r
+По умолчанию краулер обходит сайт на глубину 10 и печатает JSON-отчёт в stdout.
+
+### Основные флаги
+
+    bin/hexlet-go-crawler --depth 2 --rps 5 --retries 2 https://example.com
+
+- `--depth 2` — глубина обхода (подробнее — «Глубина обхода»);
+- `--rps 5` — не чаще 5 запросов в секунду (подробнее — «Скорость обхода»);
+- `--retries 2` — до двух повторных попыток (подробнее — «Повторные попытки»);
+- `--timeout 5s` — таймаут на один запрос (по умолчанию `15s`);
+- `--workers 4` — число параллельных воркеров (по умолчанию `4`);
+- `--user-agent "my-crawler/1.0"` — свой User-Agent;
+- `--delay 200ms` — фиксированная пауза между запросами.
+
+Полный список флагов: `bin/hexlet-go-crawler --help`.
+
+### Сохранение отчёта в файл
+
+    bin/hexlet-go-crawler --depth 1 https://example.com > report.json
+
+### Демонстрация работы (asciinema)
+
+[![Демонстрация Парсера сайтов](https://asciinema.org/a/KVy2czjvKiEwWW2X.svg)](https://asciinema.org/a/KVy2czjvKiEwWW2X)
 
 ## Глубина обхода
 
@@ -112,22 +151,72 @@
 - Один и тот же ассет (по полному URL) скачивается один раз; на других страницах
   данные берутся из кэша.
 
+## Формат отчёта (JSON)
+
+Краулер отдаёт JSON-отчёт. Все ключи обязательны, пустые строки допускаются.
+Временные поля (`generated_at`, `discovered_at`) — в формате ISO 8601.
+
+    {
+      "root_url": "https://example.com",
+      "depth": 1,
+      "generated_at": "2024-06-01T12:34:56Z",
+      "pages": [
+        {
+          "url": "https://example.com",
+          "depth": 0,
+          "http_status": 200,
+          "status": "ok",
+          "error": "",
+          "seo": {
+            "has_title": true,
+            "title": "Example title",
+            "has_description": true,
+            "description": "Example description",
+            "has_h1": true
+          },
+          "broken_links": [
+            {
+              "url": "https://example.com/missing",
+              "status_code": 404,
+              "error": "Not Found"
+            }
+          ],
+          "assets": [
+            {
+              "url": "https://example.com/static/logo.png",
+              "type": "image",
+              "status_code": 200,
+              "size_bytes": 12345,
+              "error": ""
+            }
+          ],
+          "discovered_at": "2024-06-01T12:34:56Z"
+        }
+      ]
+    }
+
+Поля:
+
+- `root_url` — стартовый адрес; `depth` — заданная глубина; `generated_at` — время сборки отчёта.
+- `pages` — список страниц. У каждой: `url`, `depth` (расстояние от старта),
+  `http_status`, `status` (`ok`/`error`), `error`, `seo`, `broken_links`, `assets`,
+  `discovered_at`.
+- `seo` — `has_title`/`title`, `has_description`/`description`, `has_h1`.
+- `broken_links` — битые ссылки: `url`, `status_code`, `error`.
+- `assets` — файлы страницы: `url`, `type`, `status_code`, `size_bytes`, `error`.
+
+Флаг `IndentJSON` меняет только форматирование (пробелы и переносы), но не
+содержимое и порядок ключей. CLI печатает отчёт как есть и добавляет один
+завершающий перевод строки.
+
 ## Стек
 
 - Go
-
-## Установка
-
-<!-- Опишите установку: клонирование, зависимости, переменные окружения -->
-
-```bash
-git clone https://github.com/VictoriscominG/go-from-scratch-project-316.git
-cd go-from-scratch-project-316
-```
-
-## Использование
-
-<!-- Добавьте примеры запуска и запись asciinema — именно это смотрит работодатель -->
+- [golang.org/x/net/html](https://pkg.go.dev/golang.org/x/net/html) — разбор HTML;
+- [goquery](https://github.com/PuerkitoBio/goquery) — поиск SEO-тегов (title, description, h1);
+- [urfave/cli/v3](https://github.com/urfave/cli) — разбор аргументов командной строки;
+- golangci-lint — линтер;
+- GitHub Actions и SonarCloud — CI, тесты с `-race` и покрытие.
 
 ---
 

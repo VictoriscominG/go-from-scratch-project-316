@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"time"
@@ -59,6 +60,12 @@ func run(ctx context.Context, cmd *cli.Command) error {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return nil
 	}
-	fmt.Println(string(report))
+	printReport(os.Stdout, report)
 	return nil
+}
+
+// printReport печатает отчёт как есть и добавляет завершающий перевод строки.
+func printReport(w io.Writer, report []byte) {
+	_, _ = w.Write(report)
+	_, _ = io.WriteString(w, "\n")
 }
