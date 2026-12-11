@@ -91,7 +91,7 @@ HTTP-клиент подменяется через поле Options.HTTPClient.
 
 ### Демонстрация работы (asciinema)
 
-[![Демонстрация Парсера сайтов](https://asciinema.org/a/KVy2czjvKiEwWW2X.svg)](https://asciinema.org/a/KVy2czjvKiEwWW2X)
+[![Демонстрация Парсера сайтов](https://asciinema.org/a/W5QRoifaRHI1TOGG.svg)](https://asciinema.org/a/W5QRoifaRHI1TOGG)
 
 ## Глубина обхода
 
